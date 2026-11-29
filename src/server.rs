@@ -70,14 +70,19 @@ fn parse_java_major_version(output: &str) -> Option<u32> {
 }
 
 fn validate_java_version(detected: Option<u32>, required: u32, mc_version: &str) -> Result<()> {
-    if let Some(major) = detected {
-        if major < required {
+    match detected {
+        Some(major) if major < required => {
             bail!(
                 "Java {major} is too old for Paper {mc_version} (requires Java {required} or newer). Please upgrade Java and try again."
             );
         }
+        None => {
+            bail!(
+                "Could not determine Java version from `java -version` output (Paper {mc_version} requires Java {required} or newer). Please ensure a supported Java installation is on your PATH."
+            );
+        }
+        Some(_) => Ok(()),
     }
-    Ok(())
 }
 
 fn find_java_binary() -> PathBuf {
@@ -488,7 +493,16 @@ mod tests {
 
         assert!(validate_java_version(Some(25), 25, "26.3").is_ok());
         assert!(validate_java_version(Some(26), 25, "26.3").is_ok());
-        assert!(validate_java_version(None, 25, "26.3").is_ok());
+
+        let unparseable_err = validate_java_version(
+            parse_java_major_version("unparseable java output"),
+            25,
+            "26.3",
+        )
+        .unwrap_err();
+        let unparseable_msg = unparseable_err.to_string();
+        assert!(unparseable_msg.contains("Could not determine Java version"));
+        assert!(unparseable_msg.contains("requires Java 25 or newer"));
     }
 
     #[test]
