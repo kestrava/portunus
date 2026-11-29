@@ -1,6 +1,6 @@
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
@@ -11,7 +11,7 @@ use anyhow::{bail, Context, Result};
 
 use crate::papermc::PaperClient;
 
-const SOCKET_NAME: &str = ".portunus.sock";
+const CONTROL_FILE_NAME: &str = ".portunus.control";
 const STOP_TIMEOUT_SECS: u64 = 120;
 const DEFAULT_MIN_JAVA_VERSION: u32 = 25;
 
@@ -81,13 +81,59 @@ fn validate_java_version(detected: Option<u32>, required: u32, mc_version: &str)
 }
 
 fn find_java_binary() -> PathBuf {
+    let exe_name = if cfg!(windows) { "java.exe" } else { "java" };
     if let Ok(java_home) = std::env::var("JAVA_HOME") {
-        let candidate = PathBuf::from(java_home).join("bin").join("java");
+        let candidate = PathBuf::from(java_home).join("bin").join(exe_name);
         if candidate.is_file() {
             return candidate;
         }
     }
-    PathBuf::from("java")
+    PathBuf::from(exe_name)
+}
+
+fn generate_control_token() -> Result<String> {
+    let mut bytes = [0u8; 32];
+    getrandom::getrandom(&mut bytes)
+        .map_err(|err| anyhow::anyhow!("Failed to generate random control token: {err}"))?;
+    Ok(hex::encode(bytes))
+}
+
+fn write_control_file(path: &Path, port: u16, token: &str) -> Result<()> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+
+    let mut file = opts
+        .open(path)
+        .with_context(|| format!("Failed to create control file '{}'", path.display()))?;
+    writeln!(file, "{port}")?;
+    writeln!(file, "{token}")?;
+    file.flush()?;
+    Ok(())
+}
+
+fn read_control_file(path: &Path) -> Result<(u16, String)> {
+    let content = fs::read_to_string(path)
+        .with_context(|| format!("Failed to read control file '{}'", path.display()))?;
+    let mut lines = content.lines();
+    let port_str = lines.next().context("Control file is missing port")?.trim();
+    let token = lines
+        .next()
+        .context("Control file is missing token")?
+        .trim()
+        .to_string();
+    let port: u16 = port_str
+        .parse()
+        .with_context(|| format!("Invalid port '{port_str}' in control file"))?;
+    if token.is_empty() {
+        bail!("Control file has an empty token");
+    }
+    Ok((port, token))
 }
 
 pub fn ensure_server_dir_and_eula(dir: &Path) -> Result<()> {
@@ -128,16 +174,21 @@ fn send_stop_command(stdin_handle: &Arc<Mutex<Option<ChildStdin>>>) -> Result<()
 }
 
 pub fn start_server(dir: &Path, mc_version: Option<&str>) -> Result<()> {
-    let sock_path = dir.join(SOCKET_NAME);
-    if sock_path.exists() {
-        match UnixStream::connect(&sock_path) {
-            Ok(_) => {
-                bail!("A server is already running in '{}'.", dir.display());
-            }
-            Err(_) => {
-                let _ = fs::remove_file(&sock_path);
-            }
+    let control_path = dir.join(CONTROL_FILE_NAME);
+    if control_path.exists() {
+        let running = match read_control_file(&control_path) {
+            Ok((port, _)) => TcpStream::connect_timeout(
+                &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+                Duration::from_secs(1),
+            )
+            .is_ok(),
+            Err(_) => false,
+        };
+
+        if running {
+            bail!("A server is already running in '{}'.", dir.display());
         }
+        let _ = fs::remove_file(&control_path);
     }
 
     let (java_bin, detected_java_version) = check_java()?;
@@ -154,11 +205,18 @@ pub fn start_server(dir: &Path, mc_version: Option<&str>) -> Result<()> {
         .context("Downloaded JAR path has no filename")?
         .to_os_string();
 
-    let listener = UnixListener::bind(&sock_path)
-        .with_context(|| format!("Failed to bind control socket at '{}'", sock_path.display()))?;
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .context("Failed to bind local control socket on 127.0.0.1")?;
+    let control_port = listener
+        .local_addr()
+        .context("Failed to read local control socket address")?
+        .port();
     listener
         .set_nonblocking(true)
         .context("Failed to configure control socket")?;
+
+    let token = generate_control_token()?;
+    write_control_file(&control_path, control_port, &token)?;
 
     println!(
         "Starting Paper {} (build {}) in '{}'...",
@@ -179,7 +237,7 @@ pub fn start_server(dir: &Path, mc_version: Option<&str>) -> Result<()> {
     {
         Ok(child) => child,
         Err(err) => {
-            let _ = fs::remove_file(&sock_path);
+            let _ = fs::remove_file(&control_path);
             return Err(err).context("Failed to start Java process");
         }
     };
@@ -225,10 +283,11 @@ pub fn start_server(dir: &Path, mc_version: Option<&str>) -> Result<()> {
         });
     }
 
-    // Listen for `portunus stop` commands over the Unix domain socket.
+    // Listen for authenticated `portunus stop` commands over loopback TCP.
     let ipc_thread = {
         let stdin_ipc = Arc::clone(&stdin_handle);
         let signal_ipc = Arc::clone(&exited_signal);
+        let expected_cmd = format!("{token} stop");
         thread::spawn(move || loop {
             {
                 let (lock, _) = &*signal_ipc;
@@ -242,12 +301,13 @@ pub fn start_server(dir: &Path, mc_version: Option<&str>) -> Result<()> {
             match listener.accept() {
                 Ok((mut stream, _)) => {
                     let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                     let mut reader = BufReader::new(match stream.try_clone() {
                         Ok(s) => s,
                         Err(_) => continue,
                     });
                     let mut cmd = String::new();
-                    if reader.read_line(&mut cmd).is_ok() && cmd.trim() == "stop" {
+                    if reader.read_line(&mut cmd).is_ok() && cmd.trim() == expected_cmd {
                         println!("Received stop request; shutting down Paper server...");
                         let _ = send_stop_command(&stdin_ipc);
 
@@ -282,7 +342,7 @@ pub fn start_server(dir: &Path, mc_version: Option<&str>) -> Result<()> {
         *guard = None;
     }
 
-    let _ = fs::remove_file(&sock_path);
+    let _ = fs::remove_file(&control_path);
 
     {
         let (lock, cvar) = &*exited_signal;
@@ -303,26 +363,28 @@ pub fn start_server(dir: &Path, mc_version: Option<&str>) -> Result<()> {
 }
 
 pub fn stop_server(dir: &Path) -> Result<()> {
-    let sock_path = dir.join(SOCKET_NAME);
-    if !sock_path.exists() {
+    let control_path = dir.join(CONTROL_FILE_NAME);
+    if !control_path.exists() {
         bail!("No running server found in '{}'.", dir.display());
     }
 
-    let mut stream = match UnixStream::connect(&sock_path) {
+    let (port, token) = read_control_file(&control_path)?;
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+
+    let mut stream = match TcpStream::connect_timeout(&addr, Duration::from_secs(5)) {
         Ok(s) => s,
-        Err(err) if err.kind() == ErrorKind::ConnectionRefused => {
-            let _ = fs::remove_file(&sock_path);
+        Err(err)
+            if err.kind() == ErrorKind::ConnectionRefused || err.kind() == ErrorKind::TimedOut =>
+        {
+            let _ = fs::remove_file(&control_path);
             bail!(
-                "No running server found in '{}' (removed stale socket).",
+                "No running server found in '{}' (removed stale control file).",
                 dir.display()
             );
         }
         Err(err) => {
             return Err(err).with_context(|| {
-                format!(
-                    "Failed to connect to running server at '{}'",
-                    sock_path.display()
-                )
+                format!("Failed to connect to running server on 127.0.0.1:{port}")
             });
         }
     };
@@ -331,9 +393,7 @@ pub fn stop_server(dir: &Path) -> Result<()> {
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
 
-    stream
-        .write_all(b"stop\n")
-        .context("Failed to send stop command to server")?;
+    writeln!(stream, "{token} stop").context("Failed to send stop command to server")?;
     stream.flush()?;
 
     println!("Stopping server in '{}'...", dir.display());
@@ -429,5 +489,23 @@ mod tests {
         assert!(validate_java_version(Some(25), 25, "26.3").is_ok());
         assert!(validate_java_version(Some(26), 25, "26.3").is_ok());
         assert!(validate_java_version(None, 25, "26.3").is_ok());
+    }
+
+    #[test]
+    fn control_file_roundtrip_and_token_generation() {
+        let tmp = std::env::temp_dir().join(format!("portunus-ctrl-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let path = tmp.join(CONTROL_FILE_NAME);
+        let token = generate_control_token().unwrap();
+        assert_eq!(token.len(), 64);
+
+        write_control_file(&path, 45678, &token).unwrap();
+        let (port, read_token) = read_control_file(&path).unwrap();
+        assert_eq!(port, 45678);
+        assert_eq!(read_token, token);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
