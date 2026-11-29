@@ -1,0 +1,10 @@
+[package]
+name = "portunus"
+version = "0.0.1"
+edition = "2021"
+description = "Self-hosted game server manager. Early placeholder, nothing usable yet."
+license = "AGPL-3.0-only"
+repository = "https://github.com/kestrava/portunus"
+readme = "README.md"
+
+[dependencies]
