@@ -13,17 +13,30 @@ use crate::papermc::PaperClient;
 
 const SOCKET_NAME: &str = ".portunus.sock";
 const STOP_TIMEOUT_SECS: u64 = 120;
+const DEFAULT_MIN_JAVA_VERSION: u32 = 25;
 
-pub fn check_java() -> Result<PathBuf> {
+pub fn check_java() -> Result<(PathBuf, Option<u32>)> {
     let java_bin = find_java_binary();
-    let output = Command::new(&java_bin)
+    check_java_at(&java_bin)
+}
+
+fn check_java_at(java_bin: &Path) -> Result<(PathBuf, Option<u32>)> {
+    let output = Command::new(java_bin)
         .arg("-version")
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output();
 
     match output {
-        Ok(out) if out.status.success() => Ok(java_bin),
+        Ok(out) if out.status.success() => {
+            let combined = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stderr),
+                String::from_utf8_lossy(&out.stdout)
+            );
+            let major = parse_java_major_version(&combined);
+            Ok((java_bin.to_path_buf(), major))
+        }
         Ok(out) => {
             let stderr = String::from_utf8_lossy(&out.stderr);
             bail!(
@@ -34,11 +47,37 @@ pub fn check_java() -> Result<PathBuf> {
         }
         Err(err) if err.kind() == ErrorKind::NotFound => {
             bail!(
-                "Java was not found on your PATH. Paper requires Java (JRE/JDK 21 or newer) to run. Please install Java and try again."
+                "Java was not found on your PATH. Paper requires Java (Java {DEFAULT_MIN_JAVA_VERSION} or newer for the latest Paper) to run. Please install Java and try again."
             );
         }
         Err(err) => Err(err).context("Failed to run `java -version`"),
     }
+}
+
+fn parse_java_major_version(output: &str) -> Option<u32> {
+    let start = output.find('"')? + 1;
+    let rest = &output[start..];
+    let end = rest.find('"')?;
+    let version_str = &rest[..end];
+
+    let mut parts = version_str.split(['.', '-', '_', '+']);
+    let first: u32 = parts.next()?.parse().ok()?;
+    if first == 1 {
+        parts.next()?.parse().ok()
+    } else {
+        Some(first)
+    }
+}
+
+fn validate_java_version(detected: Option<u32>, required: u32, mc_version: &str) -> Result<()> {
+    if let Some(major) = detected {
+        if major < required {
+            bail!(
+                "Java {major} is too old for Paper {mc_version} (requires Java {required} or newer). Please upgrade Java and try again."
+            );
+        }
+    }
+    Ok(())
 }
 
 fn find_java_binary() -> PathBuf {
@@ -101,11 +140,14 @@ pub fn start_server(dir: &Path, mc_version: Option<&str>) -> Result<()> {
         }
     }
 
-    let java_bin = check_java()?;
-    ensure_server_dir_and_eula(dir)?;
+    let (java_bin, detected_java_version) = check_java()?;
 
     let client = PaperClient::new()?;
     let build = client.resolve_latest_stable(mc_version)?;
+    let required_java = build.min_java_version.unwrap_or(DEFAULT_MIN_JAVA_VERSION);
+    validate_java_version(detected_java_version, required_java, &build.mc_version)?;
+
+    ensure_server_dir_and_eula(dir)?;
     let jar_path = client.download_jar(&build, dir)?;
     let jar_name = jar_path
         .file_name()
@@ -349,8 +391,43 @@ mod tests {
     }
 
     #[test]
-    fn check_java_succeeds_in_test_env() {
-        // OpenJDK is installed in this environment
-        assert!(check_java().is_ok());
+    fn check_java_errors_when_binary_missing() {
+        let err = check_java_at(Path::new("/nonexistent/portunus-missing-java")).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("Java was not found"));
+        assert!(msg.contains("Java 25"));
+    }
+
+    #[test]
+    fn parse_java_major_version_handles_common_formats() {
+        assert_eq!(
+            parse_java_major_version("openjdk version \"25.0.5.1\" 2026-11-17"),
+            Some(25)
+        );
+        assert_eq!(
+            parse_java_major_version("openjdk version \"21.0.2\" 2024-01-16"),
+            Some(21)
+        );
+        assert_eq!(
+            parse_java_major_version("openjdk version \"25-ea\" 2025-09-16"),
+            Some(25)
+        );
+        assert_eq!(
+            parse_java_major_version("java version \"1.8.0_402\""),
+            Some(8)
+        );
+        assert_eq!(parse_java_major_version("no version here"), None);
+    }
+
+    #[test]
+    fn validate_java_version_rejects_too_old_and_accepts_sufficient() {
+        let err = validate_java_version(Some(21), 25, "26.3").unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("Java 21 is too old for Paper 26.3"));
+        assert!(msg.contains("requires Java 25 or newer"));
+
+        assert!(validate_java_version(Some(25), 25, "26.3").is_ok());
+        assert!(validate_java_version(Some(26), 25, "26.3").is_ok());
+        assert!(validate_java_version(None, 25, "26.3").is_ok());
     }
 }

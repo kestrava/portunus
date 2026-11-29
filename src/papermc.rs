@@ -26,11 +26,32 @@ pub struct PaperBuild {
     pub download_url: String,
     pub sha256: String,
     pub size: u64,
+    pub min_java_version: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
 struct ProjectResponse {
     versions: Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct VersionResponse {
+    version: Option<VersionInfo>,
+}
+
+#[derive(Debug, Deserialize)]
+struct VersionInfo {
+    java: Option<JavaInfo>,
+}
+
+#[derive(Debug, Deserialize)]
+struct JavaInfo {
+    version: Option<JavaVersionInfo>,
+}
+
+#[derive(Debug, Deserialize)]
+struct JavaVersionInfo {
+    minimum: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -169,6 +190,8 @@ impl PaperClient {
             )
         })?;
 
+        let min_java_version = self.fetch_min_java_version(version);
+
         Ok(Some(PaperBuild {
             mc_version: version.to_string(),
             build_id: build.id,
@@ -176,7 +199,18 @@ impl PaperClient {
             download_url: download.url.clone(),
             sha256: download.checksums.sha256.clone(),
             size: download.size,
+            min_java_version,
         }))
+    }
+
+    fn fetch_min_java_version(&self, version: &str) -> Option<u32> {
+        let url = format!("{}/projects/paper/versions/{version}", self.base_url);
+        let resp = self.client.get(&url).send().ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let info: VersionResponse = resp.json().ok()?;
+        info.version?.java?.version?.minimum
     }
 
     pub fn download_jar(&self, build: &PaperBuild, dest_dir: &Path) -> Result<PathBuf> {
@@ -365,6 +399,8 @@ mod tests {
             }
         ]"#;
 
+        let version_json = r#"{"version": {"id": "26.3", "java": {"version": {"minimum": 25}}}}"#;
+
         let base_url = spawn_mock_server(vec![
             (
                 "/projects/paper",
@@ -381,6 +417,11 @@ mod tests {
                 "application/json",
                 stable_builds.as_bytes().to_vec(),
             ),
+            (
+                "/projects/paper/versions/26.3",
+                "application/json",
+                version_json.as_bytes().to_vec(),
+            ),
         ]);
 
         let client = PaperClient::with_base_url(&base_url).unwrap();
@@ -389,6 +430,7 @@ mod tests {
         assert_eq!(build.mc_version, "26.3");
         assert_eq!(build.build_id, 270);
         assert_eq!(build.jar_name, "paper-26.3-270.jar");
+        assert_eq!(build.min_java_version, Some(25));
     }
 
     #[test]
@@ -410,6 +452,7 @@ mod tests {
             download_url: format!("{base_url}/paper.jar"),
             sha256: expected_hash,
             size: jar_bytes.len() as u64,
+            min_java_version: Some(25),
         };
 
         let tmp = std::env::temp_dir().join(format!("portunus-test-{}", std::process::id()));
@@ -438,6 +481,7 @@ mod tests {
             download_url: format!("{base_url}/paper.jar"),
             sha256: "0000000000000000000000000000000000000000000000000000000000000000".to_string(),
             size: jar_bytes.len() as u64,
+            min_java_version: Some(25),
         };
 
         let tmp = std::env::temp_dir().join(format!("portunus-test-bad-{}", std::process::id()));
