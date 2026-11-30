@@ -1,0 +1,12 @@
+[Unit]
+Description=Portunus Minecraft Server Daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=%h/.local/bin/portunus daemon --dir %h/portunus/server
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

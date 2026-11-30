@@ -1,4 +1,6 @@
+mod client;
 mod container;
+mod daemon;
 mod papermc;
 mod server;
 
@@ -20,30 +22,36 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Download (if needed) and start the latest stable Paper server
-    Start {
+    /// Run the Portunus background daemon
+    Daemon {
         /// Directory where the server files and world data are stored
         #[arg(short, long, default_value = "./server")]
         dir: PathBuf,
-
+    },
+    /// Download (if needed) and start the Paper server via the daemon
+    Start {
         /// Specific Minecraft version to use (defaults to the latest stable Paper release)
         #[arg(long)]
         mc_version: Option<String>,
     },
-    /// Gracefully stop a running Paper server
-    Stop {
-        /// Directory of the running server
-        #[arg(short, long, default_value = "./server")]
-        dir: PathBuf,
-    },
+    /// Gracefully stop the running Paper server via the daemon
+    Stop,
+    /// Show the current Paper server status
+    Status,
 }
 
-fn main() -> ExitCode {
+#[tokio::main]
+async fn main() -> ExitCode {
     let cli = Cli::parse();
+    let socket_path = server::default_socket_path();
 
     let result = match cli.command {
-        Commands::Start { dir, mc_version } => server::start_server(&dir, mc_version.as_deref()),
-        Commands::Stop { dir } => server::stop_server(&dir),
+        Commands::Daemon { dir } => daemon::run_daemon(&dir, &socket_path).await,
+        Commands::Start { mc_version } => {
+            client::start_command(&socket_path, mc_version.as_deref()).await
+        }
+        Commands::Stop => client::stop_command(&socket_path).await,
+        Commands::Status => client::status_command(&socket_path).await,
     };
 
     match result {
