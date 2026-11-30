@@ -362,6 +362,64 @@
       color: var(--error-text);
     }
 
+    .logs-controls {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .logs-status {
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    .btn-jump {
+      padding: 4px 10px;
+      font-size: 12px;
+      border-radius: 999px;
+      background: var(--surface-muted);
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
+
+    .btn-jump[hidden] {
+      display: none;
+    }
+
+    .btn-jump:hover:not(:disabled) {
+      border-color: var(--text-muted);
+    }
+
+    .log-output {
+      margin: 14px 0 0;
+      padding: 12px;
+      height: 320px;
+      max-height: 55vh;
+      overflow-y: auto;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface-muted);
+      font-family: var(--mono);
+      font-size: 12.5px;
+      line-height: 1.5;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .log-empty {
+      color: var(--text-muted);
+      font-style: italic;
+    }
+
+    .log-line {
+      display: block;
+    }
+
+    .log-line.is-command {
+      color: var(--primary);
+      font-weight: 600;
+    }
+
     @media (max-width: 480px) {
       .console-form {
         flex-direction: column;
@@ -424,12 +482,26 @@
       </p>
       <ul id="history-list" class="history" aria-live="polite"></ul>
     </section>
+
+    <section class="card" aria-labelledby="logs-heading">
+      <div class="card-header">
+        <h2 id="logs-heading" class="card-title">Live Logs</h2>
+        <div class="logs-controls">
+          <button id="jump-bottom-btn" type="button" class="btn-jump" hidden>Jump to bottom</button>
+          <span id="logs-status" class="logs-status">Connecting…</span>
+        </div>
+      </div>
+      <div id="log-output" class="log-output" role="log" aria-live="off">
+        <span class="log-empty">No server output yet. Start the server to see live logs.</span>
+      </div>
+    </section>
   </main>
 
   <script>
     (function () {
       const POLL_INTERVAL_MS = 2000;
       const MAX_HISTORY_ITEMS = 8;
+      const MAX_LOG_LINES = 1000;
 
       const pollBadge = document.getElementById("poll-badge");
       const pollText = document.getElementById("poll-text");
@@ -444,11 +516,16 @@
       const sendBtn = document.getElementById("send-btn");
       const consoleHint = document.getElementById("console-hint");
       const historyList = document.getElementById("history-list");
+      const logOutput = document.getElementById("log-output");
+      const logsStatus = document.getElementById("logs-status");
+      const jumpBottomBtn = document.getElementById("jump-bottom-btn");
 
       let currentState = "stopped";
       let actionInFlight = false;
       const sentHistory = [];
       let historyCursor = -1;
+      let autoScroll = true;
+      let hasLogLines = false;
 
       function setBanner(el, message) {
         if (message) {
@@ -614,8 +691,69 @@
         }
       });
 
+      function resetLogsPlaceholder() {
+        logOutput.innerHTML = "";
+        const empty = document.createElement("span");
+        empty.className = "log-empty";
+        empty.textContent = "No server output yet. Start the server to see live logs.";
+        logOutput.appendChild(empty);
+        hasLogLines = false;
+      }
+
+      function scrollLogsToBottom() {
+        logOutput.scrollTop = logOutput.scrollHeight;
+      }
+
+      function appendLogLine(line) {
+        if (!hasLogLines) {
+          logOutput.innerHTML = "";
+          hasLogLines = true;
+        }
+
+        const span = document.createElement("span");
+        span.className = line.startsWith("> ") ? "log-line is-command" : "log-line";
+        span.textContent = line;
+        logOutput.appendChild(span);
+
+        while (logOutput.children.length > MAX_LOG_LINES) {
+          logOutput.removeChild(logOutput.firstElementChild);
+        }
+
+        if (autoScroll) {
+          scrollLogsToBottom();
+        }
+      }
+
+      logOutput.addEventListener("scroll", function () {
+        const distanceFromBottom =
+          logOutput.scrollHeight - logOutput.scrollTop - logOutput.clientHeight;
+        autoScroll = distanceFromBottom <= 16;
+        jumpBottomBtn.hidden = autoScroll;
+      });
+
+      jumpBottomBtn.addEventListener("click", function () {
+        autoScroll = true;
+        jumpBottomBtn.hidden = true;
+        scrollLogsToBottom();
+      });
+
+      function connectLogStream() {
+        const source = new EventSource("/server/logs/stream");
+        source.onopen = function () {
+          logsStatus.textContent = "Streaming";
+          resetLogsPlaceholder();
+        };
+        source.onmessage = function (event) {
+          appendLogLine(event.data);
+        };
+        source.onerror = function () {
+          logsStatus.textContent = "Reconnecting…";
+        };
+      }
+
       fetchStatus();
       setInterval(fetchStatus, POLL_INTERVAL_MS);
+      connectLogStream();
     })();
   </script>
 </body>

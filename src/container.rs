@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 
@@ -73,8 +73,14 @@ impl ServerStopSender for ChildStopSender {
     }
 }
 
+pub type OutputReader = Box<dyn Read + Send>;
+pub type OutputReaders = (Option<OutputReader>, Option<OutputReader>);
+
 pub trait ServerProcess: Send + 'static {
     fn take_stop_sender(&mut self) -> Option<Box<dyn ServerStopSender>>;
+    fn take_output_readers(&mut self) -> OutputReaders {
+        (None, None)
+    }
     fn wait(&mut self) -> Result<CommandStatus>;
 }
 
@@ -95,6 +101,20 @@ impl ServerProcess for ChildServerProcess {
                 stdin: std::sync::Mutex::new(Some(stdin)),
             }) as Box<dyn ServerStopSender>
         })
+    }
+
+    fn take_output_readers(&mut self) -> OutputReaders {
+        let stdout = self
+            .child
+            .stdout
+            .take()
+            .map(|out| Box::new(out) as OutputReader);
+        let stderr = self
+            .child
+            .stderr
+            .take()
+            .map(|err| Box::new(err) as OutputReader);
+        (stdout, stderr)
     }
 
     fn wait(&mut self) -> Result<CommandStatus> {
@@ -159,8 +179,8 @@ impl CommandRunner for SystemCommandRunner {
         let mut cmd = Command::new(program);
         cmd.args(args)
             .stdin(Stdio::piped())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit());
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
 
         // Keep `podman run` out of the terminal's foreground process group so Ctrl+C
         // is handled solely by Portunus, which sends `stop` to the container's stdin

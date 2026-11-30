@@ -1,5 +1,8 @@
+use std::collections::VecDeque;
+use std::convert::Infallible;
 use std::fmt;
 use std::fs;
+use std::io::{BufRead, BufReader, Read};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
@@ -10,15 +13,20 @@ use anyhow::{bail, Context, Result};
 use axum::extract::{Query, Request, State};
 use axum::http::{header, Method, StatusCode};
 use axum::middleware::{self, Next};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use futures_util::stream::{self, Stream};
 use serde::{Deserialize, Serialize};
 use tokio::net::{TcpListener, UnixListener};
-use tokio::sync::Notify;
+use tokio::sync::{broadcast, Notify};
 
 use crate::container::{ContainerRuntime, PodmanRuntime, ServerStopSender, SystemCommandRunner};
 use crate::server::{DefaultServerPreparer, ServerPreparer, GRACEFUL_STOP_TIMEOUT_SECS};
+
+pub const LOG_BUFFER_CAPACITY: usize = 1000;
+const LOG_BROADCAST_CAPACITY: usize = 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -68,6 +76,62 @@ pub struct CommandResponse {
     pub ok: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogEntry {
+    pub seq: u64,
+    pub line: String,
+}
+
+struct LogBufferInner {
+    capacity: usize,
+    next_seq: u64,
+    lines: VecDeque<LogEntry>,
+}
+
+pub struct LogBuffer {
+    inner: Mutex<LogBufferInner>,
+    tx: broadcast::Sender<LogEntry>,
+}
+
+impl LogBuffer {
+    pub fn new(capacity: usize) -> Self {
+        let (tx, _) = broadcast::channel(LOG_BROADCAST_CAPACITY);
+        Self {
+            inner: Mutex::new(LogBufferInner {
+                capacity: capacity.max(1),
+                next_seq: 1,
+                lines: VecDeque::with_capacity(capacity.max(1)),
+            }),
+            tx,
+        }
+    }
+
+    pub fn push(&self, line: String) {
+        let mut guard = self.inner.lock().expect("log buffer lock poisoned");
+        let seq = guard.next_seq;
+        guard.next_seq += 1;
+        let entry = LogEntry { seq, line };
+        if guard.lines.len() >= guard.capacity {
+            guard.lines.pop_front();
+        }
+        guard.lines.push_back(entry.clone());
+        let _ = self.tx.send(entry);
+    }
+
+    pub fn snapshot_and_subscribe(&self) -> (VecDeque<LogEntry>, broadcast::Receiver<LogEntry>) {
+        let guard = self.inner.lock().expect("log buffer lock poisoned");
+        let rx = self.tx.subscribe();
+        let snapshot = guard.lines.clone();
+        (snapshot, rx)
+    }
+
+    #[cfg(test)]
+    pub fn lines(&self) -> Vec<String> {
+        let guard = self.inner.lock().expect("log buffer lock poisoned");
+        guard.lines.iter().map(|e| e.line.clone()).collect()
+    }
+}
+
 struct DaemonInner {
     state: ServerState,
     last_error: Option<String>,
@@ -82,6 +146,7 @@ pub struct DaemonController {
     graceful_stop_timeout: Duration,
     inner: Mutex<DaemonInner>,
     state_notify: Arc<Notify>,
+    logs: Arc<LogBuffer>,
 }
 
 impl DaemonController {
@@ -103,7 +168,16 @@ impl DaemonController {
                 active_container_name: None,
             }),
             state_notify: Arc::new(Notify::new()),
+            logs: Arc::new(LogBuffer::new(LOG_BUFFER_CAPACITY)),
         }
+    }
+
+    pub fn push_log_line(&self, line: String) {
+        self.logs.push(line);
+    }
+
+    pub fn subscribe_logs(&self) -> (VecDeque<LogEntry>, broadcast::Receiver<LogEntry>) {
+        self.logs.snapshot_and_subscribe()
     }
 
     pub fn status(&self) -> StatusResponse {
@@ -197,6 +271,26 @@ impl DaemonController {
         };
 
         let stop_sender = process.take_stop_sender().map(Arc::from);
+        let (stdout_reader, stderr_reader) = process.take_output_readers();
+
+        let stdout_task = stdout_reader.map(|reader| {
+            let controller = Arc::clone(&self);
+            tokio::task::spawn_blocking(move || {
+                read_lines_lossy(reader, |line| {
+                    println!("{line}");
+                    controller.push_log_line(line);
+                });
+            })
+        });
+        let stderr_task = stderr_reader.map(|reader| {
+            let controller = Arc::clone(&self);
+            tokio::task::spawn_blocking(move || {
+                read_lines_lossy(reader, |line| {
+                    eprintln!("{line}");
+                    controller.push_log_line(line);
+                });
+            })
+        });
 
         {
             let mut guard = self.inner.lock().expect("daemon state lock poisoned");
@@ -208,6 +302,13 @@ impl DaemonController {
 
         // Wait for the container process to exit in a blocking task.
         let wait_result = tokio::task::spawn_blocking(move || process.wait()).await;
+
+        if let Some(task) = stdout_task {
+            let _ = task.await;
+        }
+        if let Some(task) = stderr_task {
+            let _ = task.await;
+        }
 
         let mut error_msg = None;
         let should_force_rm = match wait_result {
@@ -419,6 +520,7 @@ impl DaemonController {
             ));
         };
 
+        let cmd_for_log = cmd.clone();
         tokio::task::spawn_blocking(move || sender.send_command(&cmd))
             .await
             .map_err(|err| {
@@ -434,7 +536,26 @@ impl DaemonController {
                 )
             })?;
 
+        self.push_log_line(format!("> {cmd_for_log}"));
         Ok(())
+    }
+}
+
+fn read_lines_lossy<R: Read>(reader: R, mut on_line: impl FnMut(String)) {
+    let mut buf_reader = BufReader::new(reader);
+    let mut raw = Vec::new();
+    loop {
+        raw.clear();
+        match buf_reader.read_until(b'\n', &mut raw) {
+            Ok(0) => break,
+            Ok(_) => {
+                while matches!(raw.last(), Some(b'\n' | b'\r')) {
+                    raw.pop();
+                }
+                on_line(String::from_utf8_lossy(&raw).into_owned());
+            }
+            Err(_) => break,
+        }
     }
 }
 
@@ -469,6 +590,7 @@ pub fn router(controller: Arc<DaemonController>) -> Router {
         .route("/server/start", post(handle_start))
         .route("/server/stop", post(handle_stop))
         .route("/server/command", post(handle_command))
+        .route("/server/logs/stream", get(handle_logs_stream))
         .with_state(controller)
 }
 
@@ -512,6 +634,21 @@ async fn csrf_protection_middleware(
     next: Next,
 ) -> Response {
     if matches!(*req.method(), Method::GET | Method::HEAD) {
+        if let Some(origin_header) = req.headers().get(header::ORIGIN) {
+            let origin_ok = origin_header
+                .to_str()
+                .ok()
+                .is_some_and(|origin| is_allowed_origin(origin, web_port));
+            if !origin_ok {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(ErrorResponse {
+                        error: "Forbidden: invalid Origin header.".to_string(),
+                    }),
+                )
+                    .into_response();
+            }
+        }
         return next.run(req).await;
     }
 
@@ -548,6 +685,75 @@ async fn csrf_protection_middleware(
     }
 
     next.run(req).await
+}
+
+enum LogStreamState {
+    Snapshot {
+        items: VecDeque<LogEntry>,
+        last_seq: Option<u64>,
+        rx: broadcast::Receiver<LogEntry>,
+    },
+    Live {
+        last_seq: Option<u64>,
+        rx: broadcast::Receiver<LogEntry>,
+    },
+}
+
+async fn handle_logs_stream(
+    State(controller): State<Arc<DaemonController>>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let (items, rx) = controller.subscribe_logs();
+    let initial_state = LogStreamState::Snapshot {
+        items,
+        last_seq: None,
+        rx,
+    };
+
+    let stream = stream::unfold(initial_state, |mut state| async move {
+        loop {
+            match state {
+                LogStreamState::Snapshot {
+                    mut items,
+                    last_seq,
+                    rx,
+                } => {
+                    if let Some(entry) = items.pop_front() {
+                        let next_last_seq = Some(entry.seq);
+                        let event = Event::default().id(entry.seq.to_string()).data(entry.line);
+                        return Some((
+                            Ok(event),
+                            LogStreamState::Snapshot {
+                                items,
+                                last_seq: next_last_seq,
+                                rx,
+                            },
+                        ));
+                    }
+                    state = LogStreamState::Live { last_seq, rx };
+                }
+                LogStreamState::Live {
+                    mut last_seq,
+                    mut rx,
+                } => match rx.recv().await {
+                    Ok(entry) => {
+                        if last_seq.is_some_and(|s| entry.seq <= s) {
+                            state = LogStreamState::Live { last_seq, rx };
+                            continue;
+                        }
+                        last_seq = Some(entry.seq);
+                        let event = Event::default().id(entry.seq.to_string()).data(entry.line);
+                        return Some((Ok(event), LogStreamState::Live { last_seq, rx }));
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        state = LogStreamState::Live { last_seq, rx };
+                    }
+                    Err(broadcast::error::RecvError::Closed) => return None,
+                },
+            }
+        }
+    });
+
+    Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
 async fn handle_status(State(controller): State<Arc<DaemonController>>) -> Json<StatusResponse> {
@@ -1619,5 +1825,143 @@ mod tests {
 
         // State must remain untouched after all rejected requests.
         assert_eq!(controller.status().status, ServerState::Stopped);
+    }
+
+    #[test]
+    fn log_buffer_keeps_only_newest_1000_lines() {
+        let buffer = LogBuffer::new(LOG_BUFFER_CAPACITY);
+        for i in 1..=1250 {
+            buffer.push(format!("line {i}"));
+        }
+
+        let lines = buffer.lines();
+        assert_eq!(lines.len(), 1000);
+        assert_eq!(lines.first().unwrap(), "line 251");
+        assert_eq!(lines.last().unwrap(), "line 1250");
+    }
+
+    #[tokio::test]
+    async fn logs_stream_sends_buffered_lines_first_then_new_lines() {
+        use http_body_util::BodyExt;
+
+        let exit_notify = Arc::new(Notify::new());
+        let runner = RecordingRunner {
+            sent_commands: Arc::new(Mutex::new(Vec::new())),
+            exit_notify,
+        };
+        let controller = Arc::new(DaemonController::new(
+            PathBuf::from("/tmp/portunus-logs-stream-test"),
+            Arc::new(PodmanRuntime::new(runner)),
+            Arc::new(MockPreparer {
+                delay: Duration::ZERO,
+            }),
+            Duration::from_secs(5),
+        ));
+
+        // Pre-populate buffered lines before the SSE client connects.
+        controller.push_log_line("boot line 1".to_string());
+        controller.push_log_line("boot line 2".to_string());
+
+        let web_app = web_router(Arc::clone(&controller), 8080);
+        let resp = web_app
+            .oneshot(
+                Request::builder()
+                    .uri("/server/logs/stream")
+                    .header(header::ORIGIN, "http://localhost:8080")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        let content_type = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(content_type.starts_with("text/event-stream"));
+
+        let mut body = resp.into_body();
+        let mut received = String::new();
+
+        // Read the two buffered lines first.
+        while !received.contains("data: boot line 2") {
+            let frame = tokio::time::timeout(Duration::from_secs(2), body.frame())
+                .await
+                .expect("timed out waiting for buffered SSE frame")
+                .expect("stream ended unexpectedly")
+                .expect("frame error");
+            if let Ok(data) = frame.into_data() {
+                received.push_str(&String::from_utf8_lossy(&data));
+            }
+        }
+
+        // Verify order of buffered lines.
+        let idx1 = received.find("data: boot line 1").unwrap();
+        let idx2 = received.find("data: boot line 2").unwrap();
+        assert!(idx1 < idx2);
+
+        // Push a new live line and verify it arrives after the buffered ones.
+        controller.push_log_line("live line 3".to_string());
+        while !received.contains("data: live line 3") {
+            let frame = tokio::time::timeout(Duration::from_secs(2), body.frame())
+                .await
+                .expect("timed out waiting for live SSE frame")
+                .expect("stream ended unexpectedly")
+                .expect("frame error");
+            if let Ok(data) = frame.into_data() {
+                received.push_str(&String::from_utf8_lossy(&data));
+            }
+        }
+        let idx3 = received.find("data: live line 3").unwrap();
+        assert!(idx2 < idx3);
+    }
+
+    #[tokio::test]
+    async fn logs_stream_rejects_disallowed_origin_and_records_console_commands() {
+        let sent_commands = Arc::new(Mutex::new(Vec::new()));
+        let exit_notify = Arc::new(Notify::new());
+        let runner = RecordingRunner {
+            sent_commands,
+            exit_notify,
+        };
+        let controller = Arc::new(DaemonController::new(
+            PathBuf::from("/tmp/portunus-logs-origin-test"),
+            Arc::new(PodmanRuntime::new(runner)),
+            Arc::new(MockPreparer {
+                delay: Duration::ZERO,
+            }),
+            Duration::from_secs(5),
+        ));
+        let web_app = web_router(Arc::clone(&controller), 8080);
+
+        let bad_resp = web_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/server/logs/stream")
+                    .header(header::ORIGIN, "https://evil.example")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::FORBIDDEN);
+
+        // Start server and send `list`; verify `> list` is recorded in the log buffer.
+        controller.start(None).unwrap();
+        for _ in 0..40 {
+            if controller.status().status == ServerState::Running {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        controller.send_command("list").await.unwrap();
+        assert!(controller.logs.lines().contains(&"> list".to_string()));
+
+        controller.stop().unwrap();
+        assert!(controller.wait_until_stopped(Duration::from_secs(2)).await);
     }
 }
