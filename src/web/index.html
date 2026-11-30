@@ -70,7 +70,7 @@
 
     body {
       margin: 0;
-      padding: 24px 16px 48px;
+      padding: clamp(14px, 2.5vw, 28px) clamp(12px, 3vw, 28px) 40px;
       font-family: var(--sans);
       font-size: 15px;
       line-height: 1.5;
@@ -79,18 +79,34 @@
     }
 
     .container {
-      max-width: 620px;
+      width: 100%;
+      max-width: 760px;
       margin: 0 auto;
       display: flex;
       flex-direction: column;
       gap: 16px;
     }
 
+    .workspace {
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      min-width: 0;
+    }
+
+    .controls-column {
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      min-width: 0;
+    }
+
     header {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 12px;
+      flex-wrap: wrap;
+      gap: 10px 12px;
       padding: 4px 2px;
     }
 
@@ -393,8 +409,7 @@
     .log-output {
       margin: 14px 0 0;
       padding: 12px;
-      height: 320px;
-      max-height: 55vh;
+      height: clamp(260px, 48vh, 420px);
       overflow-y: auto;
       border-radius: 8px;
       border: 1px solid var(--border);
@@ -420,13 +435,72 @@
       font-weight: 600;
     }
 
-    @media (max-width: 480px) {
+    @media (max-width: 600px) {
+      .card {
+        padding: 16px;
+      }
+
       .console-form {
         flex-direction: column;
       }
 
+      .console-input {
+        font-size: 16px;
+        min-height: 42px;
+      }
+
+      button {
+        min-height: 42px;
+      }
+
+      .btn-jump {
+        min-height: 30px;
+      }
+
       .actions > button {
+        flex: 1 1 120px;
+      }
+
+      .log-output {
+        height: clamp(240px, 45vh, 360px);
+        font-size: 12px;
+        padding: 10px;
+      }
+    }
+
+    @media (min-width: 960px) {
+      .container {
+        max-width: 1180px;
+      }
+
+      .workspace {
+        display: grid;
+        grid-template-columns: minmax(320px, 380px) minmax(0, 1fr);
+        gap: 16px;
+        align-items: stretch;
+      }
+
+      .logs-card {
+        display: flex;
+        flex-direction: column;
+        min-height: 520px;
+      }
+
+      .log-output {
         flex: 1;
+        height: auto;
+        min-height: 380px;
+        max-height: 72vh;
+      }
+    }
+
+    @media (min-width: 1440px) {
+      .container {
+        max-width: 1360px;
+      }
+
+      .workspace {
+        grid-template-columns: 400px minmax(0, 1fr);
       }
     }
   </style>
@@ -444,57 +518,61 @@
       </div>
     </header>
 
-    <section class="card" aria-labelledby="status-heading">
-      <div class="card-header">
-        <h2 id="status-heading" class="card-title">Server Status</h2>
-        <div id="status-pill" class="status-pill" data-state="stopped" aria-live="polite">
-          <span class="status-dot" aria-hidden="true"></span>
-          <span id="status-text">stopped</span>
+    <div class="workspace">
+      <div class="controls-column">
+        <section class="card" aria-labelledby="status-heading">
+          <div class="card-header">
+            <h2 id="status-heading" class="card-title">Server Status</h2>
+            <div id="status-pill" class="status-pill" data-state="stopped" aria-live="polite">
+              <span class="status-dot" aria-hidden="true"></span>
+              <span id="status-text">stopped</span>
+            </div>
+          </div>
+
+          <div class="actions">
+            <button id="start-btn" type="button" class="btn-start" disabled>Start</button>
+            <button id="stop-btn" type="button" class="btn-stop" disabled>Stop</button>
+          </div>
+
+          <div id="last-error-banner" class="banner banner-error" role="alert" hidden></div>
+          <div id="action-error-banner" class="banner banner-error" role="alert" hidden></div>
+        </section>
+
+        <section class="card" aria-labelledby="console-heading">
+          <h2 id="console-heading" class="card-title">Console</h2>
+          <form id="console-form" class="console-form">
+            <input
+              id="console-input"
+              class="console-input"
+              type="text"
+              placeholder="say hello"
+              autocomplete="off"
+              spellcheck="false"
+              aria-label="Console command"
+              disabled
+            >
+            <button id="send-btn" type="submit" class="btn-secondary" disabled>Send</button>
+          </form>
+          <p id="console-hint" class="hint">
+            Server must be running to send console commands. Use the Stop button to stop the server.
+          </p>
+          <ul id="history-list" class="history" aria-live="polite"></ul>
+        </section>
+      </div>
+
+      <section class="card logs-card" aria-labelledby="logs-heading">
+        <div class="card-header">
+          <h2 id="logs-heading" class="card-title">Live Logs</h2>
+          <div class="logs-controls">
+            <button id="jump-bottom-btn" type="button" class="btn-jump" hidden>Jump to bottom</button>
+            <span id="logs-status" class="logs-status">Connecting…</span>
+          </div>
         </div>
-      </div>
-
-      <div class="actions">
-        <button id="start-btn" type="button" class="btn-start" disabled>Start</button>
-        <button id="stop-btn" type="button" class="btn-stop" disabled>Stop</button>
-      </div>
-
-      <div id="last-error-banner" class="banner banner-error" role="alert" hidden></div>
-      <div id="action-error-banner" class="banner banner-error" role="alert" hidden></div>
-    </section>
-
-    <section class="card" aria-labelledby="console-heading">
-      <h2 id="console-heading" class="card-title">Console</h2>
-      <form id="console-form" class="console-form">
-        <input
-          id="console-input"
-          class="console-input"
-          type="text"
-          placeholder="say hello"
-          autocomplete="off"
-          spellcheck="false"
-          aria-label="Console command"
-          disabled
-        >
-        <button id="send-btn" type="submit" class="btn-secondary" disabled>Send</button>
-      </form>
-      <p id="console-hint" class="hint">
-        Server must be running to send console commands. Use the Stop button to stop the server.
-      </p>
-      <ul id="history-list" class="history" aria-live="polite"></ul>
-    </section>
-
-    <section class="card" aria-labelledby="logs-heading">
-      <div class="card-header">
-        <h2 id="logs-heading" class="card-title">Live Logs</h2>
-        <div class="logs-controls">
-          <button id="jump-bottom-btn" type="button" class="btn-jump" hidden>Jump to bottom</button>
-          <span id="logs-status" class="logs-status">Connecting…</span>
+        <div id="log-output" class="log-output" role="log" aria-live="off">
+          <span class="log-empty">No server output yet. Start the server to see live logs.</span>
         </div>
-      </div>
-      <div id="log-output" class="log-output" role="log" aria-live="off">
-        <span class="log-empty">No server output yet. Start the server to see live logs.</span>
-      </div>
-    </section>
+      </section>
+    </div>
   </main>
 
   <script>
