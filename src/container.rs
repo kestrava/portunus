@@ -64,12 +64,22 @@ impl CommandRunner for SystemCommandRunner {
     }
 
     fn spawn_interactive(&self, program: &str, args: &[String]) -> std::io::Result<Child> {
-        Command::new(program)
-            .args(args)
+        let mut cmd = Command::new(program);
+        cmd.args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .spawn()
+            .stderr(Stdio::inherit());
+
+        // Keep `podman run` out of the terminal's foreground process group so Ctrl+C
+        // is handled solely by Portunus, which sends `stop` to the container's stdin
+        // and lets Paper finish saving cleanly.
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+
+        cmd.spawn()
     }
 }
 
