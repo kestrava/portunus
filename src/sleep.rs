@@ -420,7 +420,7 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
             else {
                 return Ok(());
             };
-            let username = parse_login_start(&login_bytes)?;
+            let _ = parse_login_start(&login_bytes)?;
 
             let disconnect = build_login_disconnect(DISCONNECT_MESSAGE);
             stream.write_all(&disconnect).await?;
@@ -428,14 +428,10 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
 
             match controller.start(None) {
                 Ok(_) => {
-                    println!(
-                        "Player '{username}' joined while server was sleeping; starting server..."
-                    );
+                    println!("A player joined while server was sleeping; starting server...");
                 }
                 Err(_) => {
-                    println!(
-                        "Player '{username}' tried to join while server is already waking up."
-                    );
+                    println!("A player tried to join while server is already waking up.");
                 }
             }
         }
