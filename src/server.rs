@@ -1,7 +1,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ChildStdin;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -15,10 +15,22 @@ use crate::container::{
 };
 use crate::papermc::PaperClient;
 
-const CONTROL_FILE_NAME: &str = ".portunus.control";
 const GRACEFUL_STOP_TIMEOUT_SECS: u64 = 60;
 const STOP_TIMEOUT_SECS: u64 = 120;
 const DEFAULT_MIN_JAVA_VERSION: u32 = 25;
+
+fn control_dir_from_env(xdg_runtime_dir: Option<&str>) -> PathBuf {
+    match xdg_runtime_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(dir) => PathBuf::from(dir).join("portunus"),
+        None => std::env::temp_dir().join("portunus"),
+    }
+}
+
+fn control_file_path_for_dir(dir: &Path) -> Result<PathBuf> {
+    let container_name = container_name_for_dir(dir)?;
+    let xdg = std::env::var("XDG_RUNTIME_DIR").ok();
+    Ok(control_dir_from_env(xdg.as_deref()).join(format!("{container_name}.control")))
+}
 
 fn validate_java_version(
     detected: Option<u32>,
@@ -49,6 +61,17 @@ fn generate_control_token() -> Result<String> {
 }
 
 fn write_control_file(path: &Path, port: u16, token: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).with_context(|| {
+            format!("Failed to create control directory '{}'", parent.display())
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+    }
+
     let mut opts = OpenOptions::new();
     opts.write(true).create(true).truncate(true);
 
@@ -133,21 +156,23 @@ fn start_server_with_runtime<R: ContainerRuntime + 'static>(
     mc_version: Option<&str>,
     runtime: Arc<R>,
 ) -> Result<()> {
-    let control_path = dir.join(CONTROL_FILE_NAME);
-    if control_path.exists() {
-        let running = match read_control_file(&control_path) {
-            Ok((port, _)) => TcpStream::connect_timeout(
-                &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
-                Duration::from_secs(1),
-            )
-            .is_ok(),
-            Err(_) => false,
-        };
+    if dir.exists() {
+        let existing_control_path = control_file_path_for_dir(dir)?;
+        if existing_control_path.exists() {
+            let running = match read_control_file(&existing_control_path) {
+                Ok((port, _)) => TcpStream::connect_timeout(
+                    &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+                    Duration::from_secs(1),
+                )
+                .is_ok(),
+                Err(_) => false,
+            };
 
-        if running {
-            bail!("A server is already running in '{}'.", dir.display());
+            if running {
+                bail!("A server is already running in '{}'.", dir.display());
+            }
+            let _ = fs::remove_file(&existing_control_path);
         }
-        let _ = fs::remove_file(&control_path);
     }
 
     runtime.preflight()?;
@@ -173,6 +198,7 @@ fn start_server_with_runtime<R: ContainerRuntime + 'static>(
 
     let host_dir = canonicalize_dir(dir)?;
     let container_name = container_name_for_dir(&host_dir)?;
+    let control_path = control_file_path_for_dir(&host_dir)?;
     let config = ContainerRunConfig {
         container_name: container_name.clone(),
         host_dir,
@@ -193,6 +219,9 @@ fn start_server_with_runtime<R: ContainerRuntime + 'static>(
 
     let token = generate_control_token()?;
     write_control_file(&control_path, control_port, &token)?;
+
+    // Clean up any stale container with the same name left behind by an earlier crash.
+    let _ = runtime.remove_container_force(&container_name);
 
     println!(
         "Starting Paper {} (build {}) in container '{}'...",
@@ -365,7 +394,10 @@ fn wait_for_exit(signal: &Arc<(Mutex<bool>, Condvar)>, timeout: Duration) -> boo
 }
 
 pub fn stop_server(dir: &Path) -> Result<()> {
-    let control_path = dir.join(CONTROL_FILE_NAME);
+    if !dir.exists() {
+        bail!("No running server found in '{}'.", dir.display());
+    }
+    let control_path = control_file_path_for_dir(dir)?;
     if !control_path.exists() {
         bail!("No running server found in '{}'.", dir.display());
     }
@@ -476,12 +508,45 @@ mod tests {
     }
 
     #[test]
-    fn control_file_roundtrip_and_token_generation() {
-        let tmp = std::env::temp_dir().join(format!("portunus-ctrl-test-{}", std::process::id()));
+    fn control_dir_prefers_xdg_runtime_dir_and_falls_back_to_temp_dir() {
+        assert_eq!(
+            control_dir_from_env(Some("/run/user/1000")),
+            PathBuf::from("/run/user/1000/portunus")
+        );
+        assert_eq!(
+            control_dir_from_env(Some("  ")),
+            std::env::temp_dir().join("portunus")
+        );
+        assert_eq!(
+            control_dir_from_env(None),
+            std::env::temp_dir().join("portunus")
+        );
+    }
+
+    #[test]
+    fn control_file_path_is_outside_server_dir() {
+        let tmp = std::env::temp_dir().join(format!("portunus-ctrlpath-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
 
-        let path = tmp.join(CONTROL_FILE_NAME);
+        let ctrl_path = control_file_path_for_dir(&tmp).unwrap();
+        let canonical_tmp = canonicalize_dir(&tmp).unwrap();
+        assert!(!ctrl_path.starts_with(&canonical_tmp));
+        assert!(ctrl_path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .ends_with(".control"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn control_file_roundtrip_and_token_generation() {
+        let tmp = std::env::temp_dir().join(format!("portunus-ctrl-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+
+        let path = tmp.join("nested").join("portunus-abc.control");
         let token = generate_control_token().unwrap();
         assert_eq!(token.len(), 64);
 
