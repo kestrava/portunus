@@ -9,7 +9,7 @@ use hyper::body::Bytes;
 use hyper_util::rt::TokioIo;
 use tokio::net::UnixStream;
 
-use crate::daemon::{ErrorResponse, ServerState, StatusResponse};
+use crate::daemon::{CommandRequest, ErrorResponse, ServerState, StatusResponse};
 
 const CLIENT_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(120);
@@ -189,6 +189,18 @@ pub async fn stop_command(socket_path: &Path) -> Result<()> {
     }
 }
 
+pub async fn console_command(socket_path: &Path, args: &[String]) -> Result<()> {
+    let raw = args.join(" ");
+    let payload = serde_json::to_vec(&CommandRequest { command: raw })?;
+    let (code, body) =
+        request_unix_socket(socket_path, Method::POST, "/server/command", Some(payload)).await?;
+    if !code.is_success() {
+        bail!("{}", parse_error_message(&body, code));
+    }
+    println!("Command sent.");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,6 +229,9 @@ mod tests {
             status_command(&missing_socket).await.unwrap_err(),
             start_command(&missing_socket, None).await.unwrap_err(),
             stop_command(&missing_socket).await.unwrap_err(),
+            console_command(&missing_socket, &["list".to_string()])
+                .await
+                .unwrap_err(),
         ] {
             let msg = err.to_string();
             assert!(
@@ -238,6 +253,10 @@ mod tests {
     impl ServerStopSender for ClientTestStopSender {
         fn send_stop(&self) -> Result<()> {
             self.exit_notify.notify_waiters();
+            Ok(())
+        }
+
+        fn send_command(&self, _command: &str) -> Result<()> {
             Ok(())
         }
     }
@@ -359,12 +378,25 @@ mod tests {
             fetch_status(&sock_path).await.unwrap().status,
             ServerState::Stopped
         );
+        assert!(console_command(&sock_path, &["list".to_string()])
+            .await
+            .is_err());
         start_command(&sock_path, Some("26.3")).await.unwrap();
         assert!(spawned.load(Ordering::SeqCst));
         assert_eq!(
             fetch_status(&sock_path).await.unwrap().status,
             ServerState::Running
         );
+        console_command(
+            &sock_path,
+            &[
+                "whitelist".to_string(),
+                "add".to_string(),
+                "Steve".to_string(),
+            ],
+        )
+        .await
+        .unwrap();
         stop_command(&sock_path).await.unwrap();
         assert_eq!(
             fetch_status(&sock_path).await.unwrap().status,

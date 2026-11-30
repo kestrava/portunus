@@ -28,6 +28,10 @@ portunus start
 # Specify a Minecraft version
 portunus start --mc-version 1.21.4
 
+# Send a server console command (watch daemon logs / journalctl for output)
+portunus console whitelist add Steve
+portunus console say hello
+
 # Gracefully stop the running server
 portunus stop
 ```

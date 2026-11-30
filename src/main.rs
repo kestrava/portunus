@@ -38,6 +38,12 @@ enum Commands {
     Stop,
     /// Show the current Paper server status
     Status,
+    /// Send a console command to the running Paper server
+    Console {
+        /// Console command to send (e.g. whitelist add Steve)
+        #[arg(required = true, num_args = 1.., trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
 }
 
 #[tokio::main]
@@ -52,6 +58,7 @@ async fn main() -> ExitCode {
         }
         Commands::Stop => client::stop_command(&socket_path).await,
         Commands::Status => client::status_command(&socket_path).await,
+        Commands::Console { command } => client::console_command(&socket_path, &command).await,
     };
 
     match result {

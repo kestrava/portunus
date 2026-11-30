@@ -56,6 +56,16 @@ pub struct ErrorResponse {
     pub error: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommandRequest {
+    pub command: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommandResponse {
+    pub ok: bool,
+}
+
 struct DaemonInner {
     state: ServerState,
     last_error: Option<String>,
@@ -384,6 +394,69 @@ impl DaemonController {
             }
         }
     }
+
+    pub async fn send_command(&self, raw_command: &str) -> Result<(), (StatusCode, String)> {
+        let cmd =
+            validate_console_command(raw_command).map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
+
+        let sender = {
+            let guard = self.inner.lock().expect("daemon state lock poisoned");
+            if guard.state != ServerState::Running {
+                return Err((
+                    StatusCode::CONFLICT,
+                    format!("Server is not running (current status: {}).", guard.state),
+                ));
+            }
+            guard.stop_sender.clone()
+        };
+
+        let Some(sender) = sender else {
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Server console stdin is unavailable.".to_string(),
+            ));
+        };
+
+        tokio::task::spawn_blocking(move || sender.send_command(&cmd))
+            .await
+            .map_err(|err| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed to execute console command task: {err}"),
+                )
+            })?
+            .map_err(|err| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed to send console command: {err:#}"),
+                )
+            })?;
+
+        Ok(())
+    }
+}
+
+pub fn validate_console_command(raw: &str) -> Result<String, String> {
+    if raw.chars().any(|c| c.is_control()) {
+        return Err("Command contains invalid control characters or newlines.".to_string());
+    }
+
+    let trimmed = raw.trim();
+    let cmd = trimmed.strip_prefix('/').unwrap_or(trimmed).trim();
+
+    if cmd.is_empty() {
+        return Err("Command cannot be empty.".to_string());
+    }
+
+    if cmd
+        .split_whitespace()
+        .next()
+        .is_some_and(|first| first.eq_ignore_ascii_case("stop"))
+    {
+        return Err("Cannot run 'stop' via console; use `portunus stop` instead.".to_string());
+    }
+
+    Ok(cmd.to_string())
 }
 
 pub fn router(controller: Arc<DaemonController>) -> Router {
@@ -391,6 +464,7 @@ pub fn router(controller: Arc<DaemonController>) -> Router {
         .route("/server/status", get(handle_status))
         .route("/server/start", post(handle_start))
         .route("/server/stop", post(handle_stop))
+        .route("/server/command", post(handle_command))
         .with_state(controller)
 }
 
@@ -431,6 +505,16 @@ async fn handle_start(
 async fn handle_stop(State(controller): State<Arc<DaemonController>>) -> Response {
     match controller.stop() {
         Ok(status) => (StatusCode::ACCEPTED, Json(status)).into_response(),
+        Err((code, error)) => (code, Json(ErrorResponse { error })).into_response(),
+    }
+}
+
+async fn handle_command(
+    State(controller): State<Arc<DaemonController>>,
+    Json(req): Json<CommandRequest>,
+) -> Response {
+    match controller.send_command(&req.command).await {
+        Ok(()) => (StatusCode::OK, Json(CommandResponse { ok: true })).into_response(),
         Err((code, error)) => (code, Json(ErrorResponse { error })).into_response(),
     }
 }
@@ -569,6 +653,10 @@ mod tests {
             if self.exit_on_stop {
                 self.exit_notify.notify_waiters();
             }
+            Ok(())
+        }
+
+        fn send_command(&self, _command: &str) -> Result<()> {
             Ok(())
         }
     }
@@ -936,5 +1024,195 @@ mod tests {
         assert_eq!(st.status, ServerState::Stopped);
         assert!(st.last_error.unwrap().contains("137"));
         assert!(podman_rm_called.load(Ordering::SeqCst));
+    }
+
+    struct RecordingStopSender {
+        sent_commands: Arc<Mutex<Vec<String>>>,
+        exit_notify: Arc<Notify>,
+    }
+
+    impl ServerStopSender for RecordingStopSender {
+        fn send_stop(&self) -> Result<()> {
+            self.exit_notify.notify_waiters();
+            Ok(())
+        }
+
+        fn send_command(&self, command: &str) -> Result<()> {
+            self.sent_commands
+                .lock()
+                .unwrap()
+                .push(format!("{command}\n"));
+            Ok(())
+        }
+    }
+
+    struct RecordingProcess {
+        stop_sender: Option<Box<dyn ServerStopSender>>,
+        exit_notify: Arc<Notify>,
+    }
+
+    impl ServerProcess for RecordingProcess {
+        fn take_stop_sender(&mut self) -> Option<Box<dyn ServerStopSender>> {
+            self.stop_sender.take()
+        }
+
+        fn wait(&mut self) -> Result<CommandStatus> {
+            tokio::runtime::Handle::current().block_on(self.exit_notify.notified());
+            Ok(CommandStatus {
+                success: true,
+                exit_code: Some(0),
+            })
+        }
+    }
+
+    struct RecordingRunner {
+        sent_commands: Arc<Mutex<Vec<String>>>,
+        exit_notify: Arc<Notify>,
+    }
+
+    impl CommandRunner for RecordingRunner {
+        fn output(&self, _program: &str, _args: &[&str]) -> std::io::Result<CommandOutput> {
+            Ok(CommandOutput {
+                success: true,
+                exit_code: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+
+        fn run_inherited(&self, _program: &str, _args: &[&str]) -> std::io::Result<CommandStatus> {
+            Ok(CommandStatus {
+                success: true,
+                exit_code: Some(0),
+            })
+        }
+
+        fn spawn_interactive(
+            &self,
+            _program: &str,
+            _args: &[String],
+        ) -> std::io::Result<Box<dyn ServerProcess>> {
+            Ok(Box::new(RecordingProcess {
+                stop_sender: Some(Box::new(RecordingStopSender {
+                    sent_commands: Arc::clone(&self.sent_commands),
+                    exit_notify: Arc::clone(&self.exit_notify),
+                })),
+                exit_notify: Arc::clone(&self.exit_notify),
+            }))
+        }
+    }
+
+    #[test]
+    fn validate_console_command_rules() {
+        assert_eq!(
+            validate_console_command("whitelist add Steve").unwrap(),
+            "whitelist add Steve"
+        );
+        assert_eq!(
+            validate_console_command("  /say hello world  ").unwrap(),
+            "say hello world"
+        );
+
+        assert!(validate_console_command("").is_err());
+        assert!(validate_console_command("   ").is_err());
+        assert!(validate_console_command("/").is_err());
+        assert!(validate_console_command("say hi\nstop").is_err());
+        assert!(validate_console_command("say hi\r\n").is_err());
+        assert!(validate_console_command("say\t hi").is_err());
+        assert!(validate_console_command("say\x00hi").is_err());
+
+        let stop_err = validate_console_command("stop").unwrap_err();
+        assert!(stop_err.contains("portunus stop"));
+        assert!(validate_console_command("/STOP")
+            .unwrap_err()
+            .contains("portunus stop"));
+    }
+
+    #[tokio::test]
+    async fn console_command_endpoint_forwards_when_running_and_rejects_invalid_or_stopped() {
+        let sent_commands = Arc::new(Mutex::new(Vec::new()));
+        let exit_notify = Arc::new(Notify::new());
+        let runner = RecordingRunner {
+            sent_commands: Arc::clone(&sent_commands),
+            exit_notify: Arc::clone(&exit_notify),
+        };
+        let controller = Arc::new(DaemonController::new(
+            PathBuf::from("/tmp/portunus-console-test"),
+            Arc::new(PodmanRuntime::new(runner)),
+            Arc::new(MockPreparer {
+                delay: Duration::ZERO,
+            }),
+            Duration::from_secs(5),
+        ));
+        let app = router(Arc::clone(&controller));
+
+        // 1. Command while stopped returns 409 Conflict.
+        let stopped_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/server/command")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(r#"{"command":"list"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stopped_resp.status(), StatusCode::CONFLICT);
+
+        // 2. Start server and wait for Running.
+        controller.start(None).unwrap();
+        for _ in 0..40 {
+            if controller.status().status == ServerState::Running {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(controller.status().status, ServerState::Running);
+
+        // 3. Valid command (with leading '/') succeeds and forwards normalized command.
+        let ok_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/server/command")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(r#"{"command":"/whitelist add Steve"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        assert_eq!(
+            *sent_commands.lock().unwrap(),
+            vec!["whitelist add Steve\n".to_string()]
+        );
+
+        // 4. Rejects stop, empty, and multi-line commands with 400 Bad Request.
+        for bad_payload in [
+            r#"{"command":"stop"}"#,
+            r#"{"command":""}"#,
+            r#"{"command":"say hi\nwhitelist off"}"#,
+        ] {
+            let bad_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/server/command")
+                        .header("Content-Type", "application/json")
+                        .body(Body::from(bad_payload))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+        }
+
+        // Clean up.
+        controller.stop().unwrap();
+        assert!(controller.wait_until_stopped(Duration::from_secs(2)).await);
     }
 }

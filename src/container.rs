@@ -27,6 +27,7 @@ pub struct CommandStatus {
 
 pub trait ServerStopSender: Send + Sync + 'static {
     fn send_stop(&self) -> Result<()>;
+    fn send_command(&self, command: &str) -> Result<()>;
 }
 
 pub struct ChildStopSender {
@@ -48,6 +49,27 @@ impl ServerStopSender for ChildStopSender {
                 .context("Failed to flush 'stop' command to server console")?;
         }
         Ok(())
+    }
+
+    fn send_command(&self, command: &str) -> Result<()> {
+        let mut guard = self
+            .stdin
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Server stdin lock poisoned"))?;
+        if let Some(stdin) = guard.as_mut() {
+            stdin
+                .write_all(command.as_bytes())
+                .context("Failed to write command to server console")?;
+            stdin
+                .write_all(b"\n")
+                .context("Failed to write newline to server console")?;
+            stdin
+                .flush()
+                .context("Failed to flush command to server console")?;
+            Ok(())
+        } else {
+            bail!("Server console stdin is closed");
+        }
     }
 }
 
