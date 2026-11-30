@@ -6,6 +6,7 @@ use std::io::{BufRead, BufReader, Read};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -22,8 +23,11 @@ use serde::{Deserialize, Serialize};
 use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::{broadcast, Notify};
 
-use crate::container::{ContainerRuntime, PodmanRuntime, ServerStopSender, SystemCommandRunner};
+use crate::container::{
+    ContainerRuntime, PodmanRuntime, ServerStopSender, SystemCommandRunner, MINECRAFT_PORT,
+};
 use crate::server::{DefaultServerPreparer, ServerPreparer, GRACEFUL_STOP_TIMEOUT_SECS};
+use crate::sleep::{bind_sleep_listener_with_retry, spawn_sleep_listener, ActiveSleepListener};
 
 pub const LOG_BUFFER_CAPACITY: usize = 1000;
 const LOG_BROADCAST_CAPACITY: usize = 1024;
@@ -51,6 +55,8 @@ impl fmt::Display for ServerState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusResponse {
     pub status: ServerState,
+    #[serde(default)]
+    pub sleeping: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
 }
@@ -134,6 +140,7 @@ impl LogBuffer {
 
 struct DaemonInner {
     state: ServerState,
+    sleeping: bool,
     last_error: Option<String>,
     stop_sender: Option<Arc<dyn ServerStopSender>>,
     active_container_name: Option<String>,
@@ -144,25 +151,43 @@ pub struct DaemonController {
     runtime: Arc<dyn ContainerRuntime>,
     preparer: Arc<dyn ServerPreparer>,
     graceful_stop_timeout: Duration,
+    sleep_addr: Option<SocketAddr>,
+    sleep_listener: tokio::sync::Mutex<Option<ActiveSleepListener>>,
+    shutting_down: AtomicBool,
     inner: Mutex<DaemonInner>,
     state_notify: Arc<Notify>,
     logs: Arc<LogBuffer>,
 }
 
 impl DaemonController {
+    #[cfg(test)]
     pub fn new(
         dir: PathBuf,
         runtime: Arc<dyn ContainerRuntime>,
         preparer: Arc<dyn ServerPreparer>,
         graceful_stop_timeout: Duration,
     ) -> Self {
+        Self::new_with_sleep(dir, runtime, preparer, graceful_stop_timeout, None)
+    }
+
+    pub fn new_with_sleep(
+        dir: PathBuf,
+        runtime: Arc<dyn ContainerRuntime>,
+        preparer: Arc<dyn ServerPreparer>,
+        graceful_stop_timeout: Duration,
+        sleep_addr: Option<SocketAddr>,
+    ) -> Self {
         Self {
             dir,
             runtime,
             preparer,
             graceful_stop_timeout,
+            sleep_addr,
+            sleep_listener: tokio::sync::Mutex::new(None),
+            shutting_down: AtomicBool::new(false),
             inner: Mutex::new(DaemonInner {
                 state: ServerState::Stopped,
+                sleeping: false,
                 last_error: None,
                 stop_sender: None,
                 active_container_name: None,
@@ -170,6 +195,54 @@ impl DaemonController {
             state_notify: Arc::new(Notify::new()),
             logs: Arc::new(LogBuffer::new(LOG_BUFFER_CAPACITY)),
         }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub async fn ensure_sleep_listener(self: &Arc<Self>) -> Result<()> {
+        let Some(addr) = self.sleep_addr else {
+            return Ok(());
+        };
+        let mut sleep_guard = self.sleep_listener.lock().await;
+        if sleep_guard.is_some() {
+            return Ok(());
+        }
+        {
+            let inner = self.inner.lock().expect("daemon state lock poisoned");
+            if inner.state != ServerState::Stopped || self.shutting_down.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+        }
+
+        let listener = bind_sleep_listener_with_retry(addr, 10, Duration::from_millis(200)).await?;
+        let active = spawn_sleep_listener(listener, Arc::clone(self))?;
+        *sleep_guard = Some(active);
+        {
+            let mut inner = self.inner.lock().expect("daemon state lock poisoned");
+            inner.sleeping = true;
+        }
+        Ok(())
+    }
+
+    pub async fn release_sleep_listener(&self) {
+        let mut sleep_guard = self.sleep_listener.lock().await;
+        if let Some(active) = sleep_guard.take() {
+            {
+                let mut inner = self.inner.lock().expect("daemon state lock poisoned");
+                inner.sleeping = false;
+            }
+            active.stop().await;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn sleep_local_addr(&self) -> Option<SocketAddr> {
+        self.sleep_listener
+            .try_lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|active| active.local_addr()))
     }
 
     pub fn push_log_line(&self, line: String) {
@@ -184,6 +257,7 @@ impl DaemonController {
         let guard = self.inner.lock().expect("daemon state lock poisoned");
         StatusResponse {
             status: guard.state,
+            sleeping: guard.sleeping,
             last_error: guard.last_error.clone(),
         }
     }
@@ -192,7 +266,7 @@ impl DaemonController {
         self: &Arc<Self>,
         mc_version: Option<String>,
     ) -> Result<StatusResponse, (StatusCode, String)> {
-        {
+        let sleeping = {
             let mut guard = self.inner.lock().expect("daemon state lock poisoned");
             match guard.state {
                 ServerState::Stopped => {
@@ -218,7 +292,8 @@ impl DaemonController {
                     ));
                 }
             }
-        }
+            guard.sleeping
+        };
         self.state_notify.notify_waiters();
 
         let controller = Arc::clone(self);
@@ -228,6 +303,7 @@ impl DaemonController {
 
         Ok(StatusResponse {
             status: ServerState::Starting,
+            sleeping,
             last_error: None,
         })
     }
@@ -242,30 +318,54 @@ impl DaemonController {
             let container_name = prepared.container_config.container_name.clone();
             // Clean up any stale container with the same name left behind by an earlier crash.
             let _ = runtime.remove_container_force(&container_name);
+            Ok::<_, anyhow::Error>(prepared)
+        })
+        .await;
 
+        let prepared = match prep_result {
+            Ok(Ok(res)) => res,
+            Ok(Err(err)) => {
+                self.fail_start(format!("{err:#}")).await;
+                return;
+            }
+            Err(join_err) => {
+                self.fail_start(format!("Start task panicked: {join_err}"))
+                    .await;
+                return;
+            }
+        };
+
+        // Release the sleep port listener before Podman binds port 25565.
+        self.release_sleep_listener().await;
+
+        let container_name = prepared.container_config.container_name.clone();
+        let runtime = Arc::clone(&self.runtime);
+        let spawn_result = tokio::task::spawn_blocking(move || {
             println!(
                 "Starting Paper {} (build {}) in container '{}'...",
-                prepared.mc_version, prepared.build_id, container_name
+                prepared.mc_version, prepared.build_id, prepared.container_config.container_name
             );
 
             match runtime.spawn_server(&prepared.container_config) {
-                Ok(process) => Ok((container_name, process)),
+                Ok(process) => Ok(process),
                 Err(err) => {
-                    let _ = runtime.remove_container_force(&container_name);
+                    let _ =
+                        runtime.remove_container_force(&prepared.container_config.container_name);
                     Err(err)
                 }
             }
         })
         .await;
 
-        let (container_name, mut process) = match prep_result {
-            Ok(Ok(res)) => res,
+        let mut process = match spawn_result {
+            Ok(Ok(proc_handle)) => proc_handle,
             Ok(Err(err)) => {
-                self.fail_start(format!("{err:#}"));
+                self.fail_start(format!("{err:#}")).await;
                 return;
             }
             Err(join_err) => {
-                self.fail_start(format!("Start task panicked: {join_err}"));
+                self.fail_start(format!("Start task panicked: {join_err}"))
+                    .await;
                 return;
             }
         };
@@ -352,9 +452,13 @@ impl DaemonController {
         }
         self.state_notify.notify_waiters();
         println!("Paper server exited.");
+
+        if let Err(err) = self.ensure_sleep_listener().await {
+            eprintln!("Failed to re-bind sleep listener: {err:#}");
+        }
     }
 
-    fn fail_start(&self, msg: String) {
+    async fn fail_start(self: &Arc<Self>, msg: String) {
         eprintln!("Failed to start server: {msg}");
         {
             let mut guard = self.inner.lock().expect("daemon state lock poisoned");
@@ -364,10 +468,14 @@ impl DaemonController {
             guard.last_error = Some(msg);
         }
         self.state_notify.notify_waiters();
+
+        if let Err(err) = self.ensure_sleep_listener().await {
+            eprintln!("Failed to re-bind sleep listener: {err:#}");
+        }
     }
 
     pub fn stop(self: &Arc<Self>) -> Result<StatusResponse, (StatusCode, String)> {
-        let (stop_sender, container_name) = {
+        let (stop_sender, container_name, sleeping) = {
             let mut guard = self.inner.lock().expect("daemon state lock poisoned");
             match guard.state {
                 ServerState::Stopped => {
@@ -385,6 +493,7 @@ impl DaemonController {
                 ServerState::Stopping => {
                     return Ok(StatusResponse {
                         status: ServerState::Stopping,
+                        sleeping: guard.sleeping,
                         last_error: guard.last_error.clone(),
                     });
                 }
@@ -393,6 +502,7 @@ impl DaemonController {
                     (
                         guard.stop_sender.clone(),
                         guard.active_container_name.clone(),
+                        guard.sleeping,
                     )
                 }
             }
@@ -406,6 +516,7 @@ impl DaemonController {
 
         Ok(StatusResponse {
             status: ServerState::Stopping,
+            sleeping,
             last_error: None,
         })
     }
@@ -470,6 +581,8 @@ impl DaemonController {
     }
 
     pub async fn shutdown(self: &Arc<Self>) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        self.release_sleep_listener().await;
         loop {
             let state = {
                 let guard = self.inner.lock().expect("daemon state lock poisoned");
@@ -496,6 +609,7 @@ impl DaemonController {
                 }
             }
         }
+        self.release_sleep_listener().await;
     }
 
     pub async fn send_command(&self, raw_command: &str) -> Result<(), (StatusCode, String)> {
@@ -892,14 +1006,17 @@ async fn wait_for_shutdown_signal() {
     }
 }
 
-pub async fn run_daemon(dir: &Path, socket_path: &Path, web_port: u16) -> Result<()> {
+pub async fn run_daemon(dir: &Path, socket_path: &Path, web_port: u16, sleep: bool) -> Result<()> {
     let runtime = Arc::new(PodmanRuntime::new(SystemCommandRunner));
     let preparer = Arc::new(DefaultServerPreparer);
-    let controller = Arc::new(DaemonController::new(
+    let sleep_addr =
+        sleep.then(|| SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, MINECRAFT_PORT)));
+    let controller = Arc::new(DaemonController::new_with_sleep(
         dir.to_path_buf(),
         runtime,
         preparer,
         Duration::from_secs(GRACEFUL_STOP_TIMEOUT_SECS),
+        sleep_addr,
     ));
 
     let unix_listener = bind_unix_socket(socket_path)?;
@@ -911,12 +1028,20 @@ pub async fn run_daemon(dir: &Path, socket_path: &Path, web_port: u16) -> Result
         }
     };
 
+    if let Err(err) = controller.ensure_sleep_listener().await {
+        let _ = fs::remove_file(socket_path);
+        return Err(err);
+    }
+
     println!(
         "Portunus daemon listening on {} and http://127.0.0.1:{} (server dir: {})",
         socket_path.display(),
         actual_web_port,
         dir.display()
     );
+    if let Some(addr) = sleep_addr {
+        println!("Sleep mode enabled: listening on {addr} while stopped.");
+    }
 
     let unix_app = router(Arc::clone(&controller));
     let web_app = web_router(Arc::clone(&controller), actual_web_port);
@@ -1596,6 +1721,7 @@ mod tests {
         assert!(html.contains("/server/start"));
         assert!(html.contains("/server/stop"));
         assert!(html.contains("/server/command"));
+        assert!(html.contains("sleeping-badge"));
     }
 
     #[tokio::test]

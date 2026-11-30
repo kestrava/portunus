@@ -3,6 +3,7 @@ mod container;
 mod daemon;
 mod papermc;
 mod server;
+mod sleep;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -30,6 +31,9 @@ enum Commands {
         /// TCP port for the local web UI (bound to 127.0.0.1 only)
         #[arg(long, default_value_t = 8080)]
         web_port: u16,
+        /// Listen on port 25565 while stopped and wake the server when a player joins
+        #[arg(long)]
+        sleep: bool,
     },
     /// Download (if needed) and start the Paper server via the daemon
     Start {
@@ -55,9 +59,11 @@ async fn main() -> ExitCode {
     let socket_path = server::default_socket_path();
 
     let result = match cli.command {
-        Commands::Daemon { dir, web_port } => {
-            daemon::run_daemon(&dir, &socket_path, web_port).await
-        }
+        Commands::Daemon {
+            dir,
+            web_port,
+            sleep,
+        } => daemon::run_daemon(&dir, &socket_path, web_port, sleep).await,
         Commands::Start { mc_version } => {
             client::start_command(&socket_path, mc_version.as_deref()).await
         }
