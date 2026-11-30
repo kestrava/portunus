@@ -6,6 +6,7 @@ use std::io::{BufRead, BufReader, Read};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -22,11 +23,18 @@ use serde::{Deserialize, Serialize};
 use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::{broadcast, Notify};
 
-use crate::container::{ContainerRuntime, PodmanRuntime, ServerStopSender, SystemCommandRunner};
+use crate::container::{
+    ContainerRuntime, PodmanRuntime, ServerStopSender, SystemCommandRunner, MINECRAFT_PORT,
+};
 use crate::server::{DefaultServerPreparer, ServerPreparer, GRACEFUL_STOP_TIMEOUT_SECS};
+use crate::sleep::{
+    bind_sleep_listener_with_retry, spawn_sleep_listener, ActiveSleepListener,
+    MinecraftStatusPinger, PlayerCountPinger,
+};
 
 pub const LOG_BUFFER_CAPACITY: usize = 1000;
 const LOG_BROADCAST_CAPACITY: usize = 1024;
+pub const IDLE_POLL_INTERVAL: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -51,6 +59,12 @@ impl fmt::Display for ServerState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusResponse {
     pub status: ServerState,
+    #[serde(default)]
+    pub sleeping: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub online_players: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_seconds_remaining: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
 }
@@ -132,8 +146,61 @@ impl LogBuffer {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct IdleTracker {
+    idle_timeout: Duration,
+    idle_since: Option<tokio::time::Instant>,
+    online_players: Option<u32>,
+}
+
+impl IdleTracker {
+    pub fn new(idle_timeout: Duration) -> Self {
+        Self {
+            idle_timeout,
+            idle_since: None,
+            online_players: None,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.idle_since = None;
+        self.online_players = None;
+    }
+
+    pub fn record_ping(&mut self, ping_result: Result<u32>, now: tokio::time::Instant) -> bool {
+        match ping_result {
+            Ok(0) => {
+                self.online_players = Some(0);
+                let since = *self.idle_since.get_or_insert(now);
+                now.saturating_duration_since(since) >= self.idle_timeout
+            }
+            Ok(count) => {
+                self.online_players = Some(count);
+                self.idle_since = None;
+                false
+            }
+            Err(_) => {
+                self.online_players = None;
+                self.idle_since = None;
+                false
+            }
+        }
+    }
+
+    pub fn snapshot(&self, now: tokio::time::Instant) -> (Option<u32>, Option<u64>) {
+        let remaining = self.idle_since.map(|since| {
+            self.idle_timeout
+                .saturating_sub(now.saturating_duration_since(since))
+                .as_secs()
+        });
+        (self.online_players, remaining)
+    }
+}
+
 struct DaemonInner {
     state: ServerState,
+    sleeping: bool,
+    idle_tracker: Option<IdleTracker>,
     last_error: Option<String>,
     stop_sender: Option<Arc<dyn ServerStopSender>>,
     active_container_name: Option<String>,
@@ -144,25 +211,45 @@ pub struct DaemonController {
     runtime: Arc<dyn ContainerRuntime>,
     preparer: Arc<dyn ServerPreparer>,
     graceful_stop_timeout: Duration,
+    sleep_addr: Option<SocketAddr>,
+    sleep_listener: tokio::sync::Mutex<Option<ActiveSleepListener>>,
+    shutting_down: AtomicBool,
     inner: Mutex<DaemonInner>,
     state_notify: Arc<Notify>,
     logs: Arc<LogBuffer>,
 }
 
 impl DaemonController {
+    #[cfg(test)]
     pub fn new(
         dir: PathBuf,
         runtime: Arc<dyn ContainerRuntime>,
         preparer: Arc<dyn ServerPreparer>,
         graceful_stop_timeout: Duration,
     ) -> Self {
+        Self::new_with_sleep(dir, runtime, preparer, graceful_stop_timeout, None, None)
+    }
+
+    pub fn new_with_sleep(
+        dir: PathBuf,
+        runtime: Arc<dyn ContainerRuntime>,
+        preparer: Arc<dyn ServerPreparer>,
+        graceful_stop_timeout: Duration,
+        sleep_addr: Option<SocketAddr>,
+        idle_timeout: Option<Duration>,
+    ) -> Self {
         Self {
             dir,
             runtime,
             preparer,
             graceful_stop_timeout,
+            sleep_addr,
+            sleep_listener: tokio::sync::Mutex::new(None),
+            shutting_down: AtomicBool::new(false),
             inner: Mutex::new(DaemonInner {
                 state: ServerState::Stopped,
+                sleeping: false,
+                idle_tracker: idle_timeout.map(IdleTracker::new),
                 last_error: None,
                 stop_sender: None,
                 active_container_name: None,
@@ -170,6 +257,54 @@ impl DaemonController {
             state_notify: Arc::new(Notify::new()),
             logs: Arc::new(LogBuffer::new(LOG_BUFFER_CAPACITY)),
         }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub async fn ensure_sleep_listener(self: &Arc<Self>) -> Result<()> {
+        let Some(addr) = self.sleep_addr else {
+            return Ok(());
+        };
+        let mut sleep_guard = self.sleep_listener.lock().await;
+        if sleep_guard.is_some() {
+            return Ok(());
+        }
+        {
+            let inner = self.inner.lock().expect("daemon state lock poisoned");
+            if inner.state != ServerState::Stopped || self.shutting_down.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+        }
+
+        let listener = bind_sleep_listener_with_retry(addr, 10, Duration::from_millis(200)).await?;
+        let active = spawn_sleep_listener(listener, Arc::clone(self))?;
+        *sleep_guard = Some(active);
+        {
+            let mut inner = self.inner.lock().expect("daemon state lock poisoned");
+            inner.sleeping = true;
+        }
+        Ok(())
+    }
+
+    pub async fn release_sleep_listener(&self) {
+        let mut sleep_guard = self.sleep_listener.lock().await;
+        if let Some(active) = sleep_guard.take() {
+            {
+                let mut inner = self.inner.lock().expect("daemon state lock poisoned");
+                inner.sleeping = false;
+            }
+            active.stop().await;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn sleep_local_addr(&self) -> Option<SocketAddr> {
+        self.sleep_listener
+            .try_lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|active| active.local_addr()))
     }
 
     pub fn push_log_line(&self, line: String) {
@@ -182,9 +317,56 @@ impl DaemonController {
 
     pub fn status(&self) -> StatusResponse {
         let guard = self.inner.lock().expect("daemon state lock poisoned");
+        let (online_players, idle_seconds_remaining) =
+            match (guard.state, guard.idle_tracker.as_ref()) {
+                (ServerState::Running, Some(tracker)) => {
+                    tracker.snapshot(tokio::time::Instant::now())
+                }
+                _ => (None, None),
+            };
         StatusResponse {
             status: guard.state,
+            sleeping: guard.sleeping,
+            online_players,
+            idle_seconds_remaining,
             last_error: guard.last_error.clone(),
+        }
+    }
+
+    pub fn record_idle_ping(
+        self: &Arc<Self>,
+        ping_result: Result<u32>,
+        now: tokio::time::Instant,
+    ) -> bool {
+        let auto_stop_timeout = {
+            let mut guard = self.inner.lock().expect("daemon state lock poisoned");
+            if guard.state != ServerState::Running {
+                if let Some(tracker) = &mut guard.idle_tracker {
+                    tracker.reset();
+                }
+                return false;
+            }
+            let Some(tracker) = &mut guard.idle_tracker else {
+                return false;
+            };
+            if tracker.record_ping(ping_result, now) {
+                Some(tracker.idle_timeout)
+            } else {
+                None
+            }
+        };
+
+        if let Some(timeout) = auto_stop_timeout {
+            let mins = timeout.as_secs() / 60;
+            let msg = format!(
+                "Auto-stopping server: 0 players online for {mins} minute(s) (sleep mode)."
+            );
+            println!("{msg}");
+            self.push_log_line(msg);
+            let _ = self.stop();
+            true
+        } else {
+            false
         }
     }
 
@@ -192,12 +374,15 @@ impl DaemonController {
         self: &Arc<Self>,
         mc_version: Option<String>,
     ) -> Result<StatusResponse, (StatusCode, String)> {
-        {
+        let sleeping = {
             let mut guard = self.inner.lock().expect("daemon state lock poisoned");
             match guard.state {
                 ServerState::Stopped => {
                     guard.state = ServerState::Starting;
                     guard.last_error = None;
+                    if let Some(tracker) = &mut guard.idle_tracker {
+                        tracker.reset();
+                    }
                 }
                 ServerState::Starting => {
                     return Err((
@@ -218,7 +403,8 @@ impl DaemonController {
                     ));
                 }
             }
-        }
+            guard.sleeping
+        };
         self.state_notify.notify_waiters();
 
         let controller = Arc::clone(self);
@@ -228,6 +414,9 @@ impl DaemonController {
 
         Ok(StatusResponse {
             status: ServerState::Starting,
+            sleeping,
+            online_players: None,
+            idle_seconds_remaining: None,
             last_error: None,
         })
     }
@@ -242,30 +431,54 @@ impl DaemonController {
             let container_name = prepared.container_config.container_name.clone();
             // Clean up any stale container with the same name left behind by an earlier crash.
             let _ = runtime.remove_container_force(&container_name);
+            Ok::<_, anyhow::Error>(prepared)
+        })
+        .await;
 
+        let prepared = match prep_result {
+            Ok(Ok(res)) => res,
+            Ok(Err(err)) => {
+                self.fail_start(format!("{err:#}")).await;
+                return;
+            }
+            Err(join_err) => {
+                self.fail_start(format!("Start task panicked: {join_err}"))
+                    .await;
+                return;
+            }
+        };
+
+        // Release the sleep port listener before Podman binds port 25565.
+        self.release_sleep_listener().await;
+
+        let container_name = prepared.container_config.container_name.clone();
+        let runtime = Arc::clone(&self.runtime);
+        let spawn_result = tokio::task::spawn_blocking(move || {
             println!(
                 "Starting Paper {} (build {}) in container '{}'...",
-                prepared.mc_version, prepared.build_id, container_name
+                prepared.mc_version, prepared.build_id, prepared.container_config.container_name
             );
 
             match runtime.spawn_server(&prepared.container_config) {
-                Ok(process) => Ok((container_name, process)),
+                Ok(process) => Ok(process),
                 Err(err) => {
-                    let _ = runtime.remove_container_force(&container_name);
+                    let _ =
+                        runtime.remove_container_force(&prepared.container_config.container_name);
                     Err(err)
                 }
             }
         })
         .await;
 
-        let (container_name, mut process) = match prep_result {
-            Ok(Ok(res)) => res,
+        let mut process = match spawn_result {
+            Ok(Ok(proc_handle)) => proc_handle,
             Ok(Err(err)) => {
-                self.fail_start(format!("{err:#}"));
+                self.fail_start(format!("{err:#}")).await;
                 return;
             }
             Err(join_err) => {
-                self.fail_start(format!("Start task panicked: {join_err}"));
+                self.fail_start(format!("Start task panicked: {join_err}"))
+                    .await;
                 return;
             }
         };
@@ -352,9 +565,13 @@ impl DaemonController {
         }
         self.state_notify.notify_waiters();
         println!("Paper server exited.");
+
+        if let Err(err) = self.ensure_sleep_listener().await {
+            eprintln!("Failed to re-bind sleep listener: {err:#}");
+        }
     }
 
-    fn fail_start(&self, msg: String) {
+    async fn fail_start(self: &Arc<Self>, msg: String) {
         eprintln!("Failed to start server: {msg}");
         {
             let mut guard = self.inner.lock().expect("daemon state lock poisoned");
@@ -364,10 +581,14 @@ impl DaemonController {
             guard.last_error = Some(msg);
         }
         self.state_notify.notify_waiters();
+
+        if let Err(err) = self.ensure_sleep_listener().await {
+            eprintln!("Failed to re-bind sleep listener: {err:#}");
+        }
     }
 
     pub fn stop(self: &Arc<Self>) -> Result<StatusResponse, (StatusCode, String)> {
-        let (stop_sender, container_name) = {
+        let (stop_sender, container_name, sleeping) = {
             let mut guard = self.inner.lock().expect("daemon state lock poisoned");
             match guard.state {
                 ServerState::Stopped => {
@@ -385,14 +606,21 @@ impl DaemonController {
                 ServerState::Stopping => {
                     return Ok(StatusResponse {
                         status: ServerState::Stopping,
+                        sleeping: guard.sleeping,
+                        online_players: None,
+                        idle_seconds_remaining: None,
                         last_error: guard.last_error.clone(),
                     });
                 }
                 ServerState::Running => {
                     guard.state = ServerState::Stopping;
+                    if let Some(tracker) = &mut guard.idle_tracker {
+                        tracker.reset();
+                    }
                     (
                         guard.stop_sender.clone(),
                         guard.active_container_name.clone(),
+                        guard.sleeping,
                     )
                 }
             }
@@ -406,6 +634,9 @@ impl DaemonController {
 
         Ok(StatusResponse {
             status: ServerState::Stopping,
+            sleeping,
+            online_players: None,
+            idle_seconds_remaining: None,
             last_error: None,
         })
     }
@@ -470,6 +701,8 @@ impl DaemonController {
     }
 
     pub async fn shutdown(self: &Arc<Self>) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        self.release_sleep_listener().await;
         loop {
             let state = {
                 let guard = self.inner.lock().expect("daemon state lock poisoned");
@@ -496,6 +729,7 @@ impl DaemonController {
                 }
             }
         }
+        self.release_sleep_listener().await;
     }
 
     pub async fn send_command(&self, raw_command: &str) -> Result<(), (StatusCode, String)> {
@@ -892,14 +1126,56 @@ async fn wait_for_shutdown_signal() {
     }
 }
 
-pub async fn run_daemon(dir: &Path, socket_path: &Path, web_port: u16) -> Result<()> {
+pub async fn run_idle_monitor(
+    controller: Arc<DaemonController>,
+    pinger: Arc<dyn PlayerCountPinger>,
+    ping_addr: SocketAddr,
+    poll_interval: Duration,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) {
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep(poll_interval) => {}
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
+        }
+
+        if *shutdown_rx.borrow() {
+            break;
+        }
+
+        if controller.status().status != ServerState::Running {
+            continue;
+        }
+
+        let ping_result = pinger.ping_online_players(ping_addr).await;
+        controller.record_idle_ping(ping_result, tokio::time::Instant::now());
+    }
+}
+
+pub async fn run_daemon(
+    dir: &Path,
+    socket_path: &Path,
+    web_port: u16,
+    sleep: bool,
+    idle_minutes: u64,
+) -> Result<()> {
     let runtime = Arc::new(PodmanRuntime::new(SystemCommandRunner));
     let preparer = Arc::new(DefaultServerPreparer);
-    let controller = Arc::new(DaemonController::new(
+    let sleep_addr =
+        sleep.then(|| SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, MINECRAFT_PORT)));
+    let idle_timeout = sleep.then(|| Duration::from_secs(idle_minutes * 60));
+    let controller = Arc::new(DaemonController::new_with_sleep(
         dir.to_path_buf(),
         runtime,
         preparer,
         Duration::from_secs(GRACEFUL_STOP_TIMEOUT_SECS),
+        sleep_addr,
+        idle_timeout,
     ));
 
     let unix_listener = bind_unix_socket(socket_path)?;
@@ -911,12 +1187,22 @@ pub async fn run_daemon(dir: &Path, socket_path: &Path, web_port: u16) -> Result
         }
     };
 
+    if let Err(err) = controller.ensure_sleep_listener().await {
+        let _ = fs::remove_file(socket_path);
+        return Err(err);
+    }
+
     println!(
         "Portunus daemon listening on {} and http://127.0.0.1:{} (server dir: {})",
         socket_path.display(),
         actual_web_port,
         dir.display()
     );
+    if let Some(addr) = sleep_addr {
+        println!(
+            "Sleep mode enabled: listening on {addr} while stopped (auto-sleep after {idle_minutes}m idle)."
+        );
+    }
 
     let unix_app = router(Arc::clone(&controller));
     let web_app = web_router(Arc::clone(&controller), actual_web_port);
@@ -929,6 +1215,17 @@ pub async fn run_daemon(dir: &Path, socket_path: &Path, web_port: u16) -> Result
         shutdown_controller.shutdown().await;
         let _ = shutdown_tx.send(true);
     });
+
+    if sleep {
+        let ping_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, MINECRAFT_PORT));
+        tokio::spawn(run_idle_monitor(
+            Arc::clone(&controller),
+            Arc::new(MinecraftStatusPinger),
+            ping_addr,
+            IDLE_POLL_INTERVAL,
+            shutdown_rx.clone(),
+        ));
+    }
 
     let mut unix_shutdown = shutdown_rx.clone();
     let unix_server = async move {
@@ -1596,6 +1893,7 @@ mod tests {
         assert!(html.contains("/server/start"));
         assert!(html.contains("/server/stop"));
         assert!(html.contains("/server/command"));
+        assert!(html.contains("sleeping-badge"));
     }
 
     #[tokio::test]
@@ -1963,5 +2261,153 @@ mod tests {
 
         controller.stop().unwrap();
         assert!(controller.wait_until_stopped(Duration::from_secs(2)).await);
+    }
+
+    struct MockPinger {
+        next_result: Mutex<Result<u32, String>>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl MockPinger {
+        fn new(initial: Result<u32, String>) -> Self {
+            Self {
+                next_result: Mutex::new(initial),
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn set(&self, res: Result<u32, String>) {
+            *self.next_result.lock().unwrap() = res;
+        }
+    }
+
+    impl PlayerCountPinger for MockPinger {
+        fn ping_online_players(&self, _addr: SocketAddr) -> crate::sleep::PingFuture {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let res = self.next_result.lock().unwrap().clone();
+            Box::pin(async move { res.map_err(|msg| anyhow::anyhow!(msg)) })
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_tracker_starts_resets_ignores_errors_and_triggers_at_timeout() {
+        let t0 = tokio::time::Instant::now();
+        let mut tracker = IdleTracker::new(Duration::from_secs(120));
+
+        // Initial snapshot is unknown.
+        assert_eq!(tracker.snapshot(t0), (None, None));
+
+        // First 0-player ping starts the timer.
+        assert!(!tracker.record_ping(Ok(0), t0));
+        assert_eq!(tracker.snapshot(t0), (Some(0), Some(120)));
+
+        // After 60s with 0 players, countdown is 60s.
+        let t1 = t0 + Duration::from_secs(60);
+        assert!(!tracker.record_ping(Ok(0), t1));
+        assert_eq!(tracker.snapshot(t1), (Some(0), Some(60)));
+
+        // Player joins -> timer resets!
+        let t2 = t0 + Duration::from_secs(90);
+        assert!(!tracker.record_ping(Ok(2), t2));
+        assert_eq!(tracker.snapshot(t2), (Some(2), None));
+
+        // Player leaves -> timer starts fresh from t3.
+        let t3 = t0 + Duration::from_secs(100);
+        assert!(!tracker.record_ping(Ok(0), t3));
+        assert_eq!(tracker.snapshot(t3), (Some(0), Some(120)));
+
+        // Failed ping -> treated as unknown, resets idle timer, never triggers stop.
+        let t4 = t3 + Duration::from_secs(150);
+        assert!(!tracker.record_ping(Err(anyhow::anyhow!("connection refused")), t4));
+        assert_eq!(tracker.snapshot(t4), (None, None));
+
+        // New 0-player streak reaches full 120s -> triggers stop.
+        let t5 = t4 + Duration::from_secs(10);
+        assert!(!tracker.record_ping(Ok(0), t5));
+        assert!(!tracker.record_ping(Ok(0), t5 + Duration::from_secs(119)));
+        assert!(tracker.record_ping(Ok(0), t5 + Duration::from_secs(120)));
+    }
+
+    #[tokio::test]
+    async fn idle_monitor_never_fires_during_starting_or_stopping_and_stops_when_idle() {
+        let exit_notify = Arc::new(Notify::new());
+        let stopped_flag = Arc::new(AtomicBool::new(false));
+        let podman_stop_called = Arc::new(AtomicBool::new(false));
+        let podman_rm_called = Arc::new(AtomicBool::new(false));
+        let exit_status = Arc::new(Mutex::new(CommandStatus {
+            success: true,
+            exit_code: Some(0),
+        }));
+
+        let runner = MockDaemonRunner {
+            stopped_flag: Arc::clone(&stopped_flag),
+            exit_on_stop: true,
+            exit_notify: Arc::clone(&exit_notify),
+            exit_status,
+            podman_stop_called,
+            podman_rm_called,
+        };
+
+        let controller = Arc::new(DaemonController::new_with_sleep(
+            PathBuf::from("/tmp/portunus-idle-monitor-test"),
+            Arc::new(PodmanRuntime::new(runner)),
+            Arc::new(MockPreparer {
+                delay: Duration::ZERO,
+            }),
+            Duration::from_secs(5),
+            None,
+            Some(Duration::from_millis(60)),
+        ));
+
+        let pinger = Arc::new(MockPinger::new(Ok(0)));
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let monitor = tokio::spawn(run_idle_monitor(
+            Arc::clone(&controller),
+            Arc::clone(&pinger) as Arc<dyn PlayerCountPinger>,
+            "127.0.0.1:25565".parse().unwrap(),
+            Duration::from_millis(15),
+            shutdown_rx,
+        ));
+
+        // While Stopped, monitor should not ping or stop.
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        assert_eq!(pinger.calls.load(Ordering::SeqCst), 0);
+
+        // Even if record_idle_ping is called while Starting/Stopping, it never triggers stop.
+        controller.start(None).unwrap();
+        assert_eq!(controller.status().status, ServerState::Starting);
+        assert!(!controller.record_idle_ping(Ok(0), tokio::time::Instant::now()));
+
+        // Wait for Running.
+        for _ in 0..40 {
+            if controller.status().status == ServerState::Running {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(controller.status().status, ServerState::Running);
+
+        // Player joins -> timer stays reset while online_players > 0.
+        pinger.set(Ok(1));
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(controller.status().online_players, Some(1));
+        assert_eq!(controller.status().idle_seconds_remaining, None);
+        assert!(!stopped_flag.load(Ordering::SeqCst));
+
+        // Player leaves -> 0 players for idle_timeout triggers graceful stop.
+        pinger.set(Ok(0));
+        assert!(controller.wait_until_stopped(Duration::from_secs(2)).await);
+        assert!(stopped_flag.load(Ordering::SeqCst));
+        assert!(controller
+            .logs
+            .lines()
+            .iter()
+            .any(|l| l.contains("Auto-stopping server: 0 players online")));
+
+        // While Stopping/Stopped, record_idle_ping never fires.
+        assert!(!controller.record_idle_ping(Ok(0), tokio::time::Instant::now()));
+
+        let _ = shutdown_tx.send(true);
+        let _ = monitor.await;
     }
 }
