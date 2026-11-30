@@ -10,13 +10,13 @@ Requires rootless [Podman](https://podman.io/docs/installation) (no Java install
 
 ### Running the daemon manually
 
-Start the daemon in one terminal (it listens on `$XDG_RUNTIME_DIR/portunus/portunus.sock` and starts no server until requested):
+Start the daemon in one terminal (it listens on `$XDG_RUNTIME_DIR/portunus/portunus.sock` and serves a local web UI on `http://127.0.0.1:8080`, configurable with `--web-port`, and starts no server until requested):
 
 ```bash
 portunus daemon --dir ./server
 ```
 
-Then manage the server from another terminal:
+Then manage the server from the web UI at `http://127.0.0.1:8080` or from another terminal:
 
 ```bash
 # Check server status (stopped, starting, running, stopping)

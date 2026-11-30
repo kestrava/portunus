@@ -1,18 +1,20 @@
 use std::fmt;
 use std::fs;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use axum::extract::{Query, State};
-use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
+use axum::extract::{Query, Request, State};
+use axum::http::{header, Method, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
-use tokio::net::UnixListener;
+use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::Notify;
 
 use crate::container::{ContainerRuntime, PodmanRuntime, ServerStopSender, SystemCommandRunner};
@@ -459,6 +461,8 @@ pub fn validate_console_command(raw: &str) -> Result<String, String> {
     Ok(cmd.to_string())
 }
 
+const INDEX_HTML: &str = include_str!("web/index.html");
+
 pub fn router(controller: Arc<DaemonController>) -> Router {
     Router::new()
         .route("/server/status", get(handle_status))
@@ -466,6 +470,84 @@ pub fn router(controller: Arc<DaemonController>) -> Router {
         .route("/server/stop", post(handle_stop))
         .route("/server/command", post(handle_command))
         .with_state(controller)
+}
+
+pub fn web_router(controller: Arc<DaemonController>, web_port: u16) -> Router {
+    router(controller)
+        .route("/", get(handle_index))
+        .layer(middleware::from_fn_with_state(
+            web_port,
+            csrf_protection_middleware,
+        ))
+}
+
+async fn handle_index() -> Html<&'static str> {
+    Html(INDEX_HTML)
+}
+
+fn is_allowed_origin(origin: &str, web_port: u16) -> bool {
+    let normalized = origin.trim();
+    if normalized.eq_ignore_ascii_case(&format!("http://127.0.0.1:{web_port}"))
+        || normalized.eq_ignore_ascii_case(&format!("http://localhost:{web_port}"))
+    {
+        return true;
+    }
+    if web_port == 80
+        && (normalized.eq_ignore_ascii_case("http://127.0.0.1")
+            || normalized.eq_ignore_ascii_case("http://localhost"))
+    {
+        return true;
+    }
+    false
+}
+
+fn is_json_content_type(content_type: &str) -> bool {
+    let media_type = content_type.split(';').next().unwrap_or("").trim();
+    media_type.eq_ignore_ascii_case("application/json")
+}
+
+async fn csrf_protection_middleware(
+    State(web_port): State<u16>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if matches!(*req.method(), Method::GET | Method::HEAD) {
+        return next.run(req).await;
+    }
+
+    let origin_ok = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|origin| is_allowed_origin(origin, web_port));
+
+    if !origin_ok {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ErrorResponse {
+                error: "Forbidden: missing or invalid Origin header.".to_string(),
+            }),
+        )
+            .into_response();
+    }
+
+    let content_type_ok = req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(is_json_content_type);
+
+    if !content_type_ok {
+        return (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            Json(ErrorResponse {
+                error: "Content-Type must be application/json.".to_string(),
+            }),
+        )
+            .into_response();
+    }
+
+    next.run(req).await
 }
 
 async fn handle_status(State(controller): State<Arc<DaemonController>>) -> Json<StatusResponse> {
@@ -567,6 +649,18 @@ pub fn bind_unix_socket(socket_path: &Path) -> Result<UnixListener> {
     Ok(listener)
 }
 
+pub async fn bind_web_listener(web_port: u16) -> Result<(TcpListener, u16)> {
+    let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, web_port));
+    let listener = TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("Failed to bind web UI listener on {addr}"))?;
+    let actual_port = listener
+        .local_addr()
+        .context("Failed to read web UI listener address")?
+        .port();
+    Ok((listener, actual_port))
+}
+
 async fn wait_for_shutdown_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
@@ -592,7 +686,7 @@ async fn wait_for_shutdown_signal() {
     }
 }
 
-pub async fn run_daemon(dir: &Path, socket_path: &Path) -> Result<()> {
+pub async fn run_daemon(dir: &Path, socket_path: &Path, web_port: u16) -> Result<()> {
     let runtime = Arc::new(PodmanRuntime::new(SystemCommandRunner));
     let preparer = Arc::new(DefaultServerPreparer);
     let controller = Arc::new(DaemonController::new(
@@ -602,26 +696,58 @@ pub async fn run_daemon(dir: &Path, socket_path: &Path) -> Result<()> {
         Duration::from_secs(GRACEFUL_STOP_TIMEOUT_SECS),
     ));
 
-    let listener = bind_unix_socket(socket_path)?;
+    let unix_listener = bind_unix_socket(socket_path)?;
+    let (web_listener, actual_web_port) = match bind_web_listener(web_port).await {
+        Ok(res) => res,
+        Err(err) => {
+            let _ = fs::remove_file(socket_path);
+            return Err(err);
+        }
+    };
+
     println!(
-        "Portunus daemon listening on {} (server dir: {})",
+        "Portunus daemon listening on {} and http://127.0.0.1:{} (server dir: {})",
         socket_path.display(),
+        actual_web_port,
         dir.display()
     );
 
-    let app = router(Arc::clone(&controller));
+    let unix_app = router(Arc::clone(&controller));
+    let web_app = web_router(Arc::clone(&controller), actual_web_port);
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let shutdown_controller = Arc::clone(&controller);
+    tokio::spawn(async move {
+        wait_for_shutdown_signal().await;
+        eprintln!("\nReceived shutdown signal, stopping daemon...");
+        shutdown_controller.shutdown().await;
+        let _ = shutdown_tx.send(true);
+    });
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            wait_for_shutdown_signal().await;
-            eprintln!("\nReceived shutdown signal, stopping daemon...");
-            shutdown_controller.shutdown().await;
-        })
-        .await
-        .context("Daemon HTTP server error")?;
+    let mut unix_shutdown = shutdown_rx.clone();
+    let unix_server = async move {
+        axum::serve(unix_listener, unix_app)
+            .with_graceful_shutdown(async move {
+                let _ = unix_shutdown.changed().await;
+            })
+            .await
+            .context("Daemon Unix socket HTTP server error")
+    };
 
+    let mut web_shutdown = shutdown_rx;
+    let web_server = async move {
+        axum::serve(web_listener, web_app)
+            .with_graceful_shutdown(async move {
+                let _ = web_shutdown.changed().await;
+            })
+            .await
+            .context("Daemon web UI HTTP server error")
+    };
+
+    let serve_result = tokio::try_join!(unix_server, web_server);
     let _ = fs::remove_file(socket_path);
+    serve_result?;
+
     println!("Portunus daemon stopped cleanly.");
     Ok(())
 }
@@ -1214,5 +1340,284 @@ mod tests {
         // Clean up.
         controller.stop().unwrap();
         assert!(controller.wait_until_stopped(Duration::from_secs(2)).await);
+    }
+
+    #[tokio::test]
+    async fn bind_web_listener_binds_to_localhost_only() {
+        let (listener, port) = bind_web_listener(0).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        assert_eq!(addr.ip(), std::net::IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_eq!(addr.port(), port);
+        assert_ne!(port, 0);
+    }
+
+    #[tokio::test]
+    async fn web_index_serves_embedded_html() {
+        let exit_notify = Arc::new(Notify::new());
+        let runner = RecordingRunner {
+            sent_commands: Arc::new(Mutex::new(Vec::new())),
+            exit_notify,
+        };
+        let controller = Arc::new(DaemonController::new(
+            PathBuf::from("/tmp/portunus-web-index-test"),
+            Arc::new(PodmanRuntime::new(runner)),
+            Arc::new(MockPreparer {
+                delay: Duration::ZERO,
+            }),
+            Duration::from_secs(5),
+        ));
+        let app = web_router(controller, 8080);
+
+        let resp = app
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let content_type = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(content_type.starts_with("text/html"));
+
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let html = std::str::from_utf8(&body).unwrap();
+        assert!(html.contains("Portunus"));
+        assert!(html.contains("/server/status"));
+        assert!(html.contains("/server/start"));
+        assert!(html.contains("/server/stop"));
+        assert!(html.contains("/server/command"));
+    }
+
+    #[tokio::test]
+    async fn web_routes_match_socket_api_and_enforce_same_rules() {
+        let sent_commands = Arc::new(Mutex::new(Vec::new()));
+        let exit_notify = Arc::new(Notify::new());
+        let runner = RecordingRunner {
+            sent_commands: Arc::clone(&sent_commands),
+            exit_notify,
+        };
+        let controller = Arc::new(DaemonController::new(
+            PathBuf::from("/tmp/portunus-web-routes-test"),
+            Arc::new(PodmanRuntime::new(runner)),
+            Arc::new(MockPreparer {
+                delay: Duration::ZERO,
+            }),
+            Duration::from_secs(5),
+        ));
+        let socket_app = router(Arc::clone(&controller));
+        let web_app = web_router(Arc::clone(&controller), 8080);
+
+        // Status matches between socket API and web API.
+        assert_eq!(get_status(&socket_app).await, get_status(&web_app).await);
+
+        // Start via web route with valid Origin and Content-Type.
+        let start_resp = web_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/server/start")
+                    .header(header::ORIGIN, "http://localhost:8080")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(start_resp.status(), StatusCode::ACCEPTED);
+
+        for _ in 0..40 {
+            if get_status(&web_app).await.status == ServerState::Running {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(get_status(&socket_app).await.status, ServerState::Running);
+
+        // Valid console command via web route.
+        let cmd_resp = web_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/server/command")
+                    .header(header::ORIGIN, "http://127.0.0.1:8080")
+                    .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+                    .body(Body::from(r#"{"command":"say hello"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cmd_resp.status(), StatusCode::OK);
+        assert_eq!(
+            *sent_commands.lock().unwrap(),
+            vec!["say hello\n".to_string()]
+        );
+
+        // `stop` via console is refused identically to the socket API.
+        let socket_stop_cmd_resp = socket_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/server/command")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"command":"stop"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let web_stop_cmd_resp = web_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/server/command")
+                    .header(header::ORIGIN, "http://localhost:8080")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"command":"stop"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(socket_stop_cmd_resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(web_stop_cmd_resp.status(), socket_stop_cmd_resp.status());
+        let socket_err: ErrorResponse = serde_json::from_slice(
+            &axum::body::to_bytes(socket_stop_cmd_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let web_err: ErrorResponse = serde_json::from_slice(
+            &axum::body::to_bytes(web_stop_cmd_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(web_err.error, socket_err.error);
+
+        // Stop via web route.
+        let stop_resp = web_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/server/stop")
+                    .header(header::ORIGIN, "http://localhost:8080")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stop_resp.status(), StatusCode::ACCEPTED);
+        assert!(controller.wait_until_stopped(Duration::from_secs(2)).await);
+        assert_eq!(get_status(&web_app).await.status, ServerState::Stopped);
+    }
+
+    #[tokio::test]
+    async fn web_csrf_rejects_wrong_or_missing_origin_and_content_type() {
+        let exit_notify = Arc::new(Notify::new());
+        let runner = RecordingRunner {
+            sent_commands: Arc::new(Mutex::new(Vec::new())),
+            exit_notify,
+        };
+        let controller = Arc::new(DaemonController::new(
+            PathBuf::from("/tmp/portunus-web-csrf-test"),
+            Arc::new(PodmanRuntime::new(runner)),
+            Arc::new(MockPreparer {
+                delay: Duration::ZERO,
+            }),
+            Duration::from_secs(5),
+        ));
+        let web_app = web_router(Arc::clone(&controller), 8080);
+
+        for uri in ["/server/start", "/server/stop", "/server/command"] {
+            // Missing Origin -> 403 Forbidden.
+            let missing_origin = web_app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from("{}"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(missing_origin.status(), StatusCode::FORBIDDEN);
+
+            // Wrong Origin -> 403 Forbidden.
+            for bad_origin in [
+                "https://evil.example",
+                "http://localhost:9999",
+                "http://127.0.0.1:9090",
+                "null",
+            ] {
+                let wrong_origin = web_app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri(uri)
+                            .header(header::ORIGIN, bad_origin)
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(Body::from("{}"))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    wrong_origin.status(),
+                    StatusCode::FORBIDDEN,
+                    "expected 403 for origin {bad_origin} on {uri}"
+                );
+            }
+
+            // Missing Content-Type -> 415 Unsupported Media Type.
+            let missing_ct = web_app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header(header::ORIGIN, "http://localhost:8080")
+                        .body(Body::from("{}"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(missing_ct.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+            // Wrong Content-Type -> 415 Unsupported Media Type.
+            for bad_ct in ["text/plain", "application/x-www-form-urlencoded"] {
+                let wrong_ct = web_app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri(uri)
+                            .header(header::ORIGIN, "http://127.0.0.1:8080")
+                            .header(header::CONTENT_TYPE, bad_ct)
+                            .body(Body::from("{}"))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    wrong_ct.status(),
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "expected 415 for content-type {bad_ct} on {uri}"
+                );
+            }
+        }
+
+        // State must remain untouched after all rejected requests.
+        assert_eq!(controller.status().status, ServerState::Stopped);
     }
 }
