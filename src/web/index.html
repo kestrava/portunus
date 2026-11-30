@@ -1,0 +1,838 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Portunus — Server Control</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f6f7f9;
+      --surface: #ffffff;
+      --surface-muted: #f0f2f5;
+      --border: #dfe3ea;
+      --text: #16181d;
+      --text-muted: #5b6372;
+      --primary: #17694b;
+      --primary-hover: #12543c;
+      --primary-text: #ffffff;
+      --danger: #b42318;
+      --danger-hover: #911b12;
+      --danger-text: #ffffff;
+      --error-bg: #fef3f2;
+      --error-border: #fecdca;
+      --error-text: #912018;
+      --ok-bg: #ecfdf3;
+      --ok-border: #abefc6;
+      --ok-text: #067647;
+      --status-stopped: #667085;
+      --status-starting: #b54708;
+      --status-running: #067647;
+      --status-stopping: #b54708;
+      --focus: #2e7d5b;
+      --shadow: 0 1px 2px rgba(16, 24, 40, 0.06);
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0f1216;
+        --surface: #171b21;
+        --surface-muted: #1e232b;
+        --border: #2b323d;
+        --text: #eef1f6;
+        --text-muted: #98a2b3;
+        --primary: #1f8a63;
+        --primary-hover: #259e72;
+        --primary-text: #ffffff;
+        --danger: #c93b2b;
+        --danger-hover: #dd4b39;
+        --danger-text: #ffffff;
+        --error-bg: #2a1618;
+        --error-border: #612525;
+        --error-text: #fda29b;
+        --ok-bg: #11261c;
+        --ok-border: #1e4d36;
+        --ok-text: #75e0a7;
+        --status-stopped: #98a2b3;
+        --status-starting: #fdb022;
+        --status-running: #47cd89;
+        --status-stopping: #fdb022;
+        --focus: #47cd89;
+        --shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+      }
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      padding: clamp(14px, 2.5vw, 28px) clamp(12px, 3vw, 28px) 40px;
+      font-family: var(--sans);
+      font-size: 15px;
+      line-height: 1.5;
+      background: var(--bg);
+      color: var(--text);
+    }
+
+    .container {
+      width: 100%;
+      max-width: 760px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .workspace {
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      min-width: 0;
+    }
+
+    .controls-column {
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      min-width: 0;
+    }
+
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px 12px;
+      padding: 4px 2px;
+    }
+
+    .brand {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    h1 {
+      margin: 0;
+      font-size: 20px;
+      font-weight: 650;
+      letter-spacing: -0.015em;
+    }
+
+    .subtitle {
+      margin: 0;
+      font-size: 13px;
+      color: var(--text-muted);
+    }
+
+    .poll-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      color: var(--text-muted);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 4px 10px;
+      white-space: nowrap;
+    }
+
+    .poll-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--status-running);
+      flex-shrink: 0;
+    }
+
+    .poll-badge.offline .poll-dot {
+      background: var(--danger);
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 20px;
+      box-shadow: var(--shadow);
+    }
+
+    .card-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .card-title {
+      margin: 0;
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--text-muted);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 12px;
+      border-radius: 999px;
+      background: var(--surface-muted);
+      border: 1px solid var(--border);
+      font-size: 14px;
+      font-weight: 600;
+      font-family: var(--mono);
+    }
+
+    .status-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: var(--status-stopped);
+      flex-shrink: 0;
+    }
+
+    .status-pill[data-state="stopped"] .status-dot {
+      background: var(--status-stopped);
+    }
+
+    .status-pill[data-state="running"] .status-dot {
+      background: var(--status-running);
+    }
+
+    .status-pill[data-state="starting"] .status-dot,
+    .status-pill[data-state="stopping"] .status-dot {
+      background: var(--status-starting);
+      animation: pulse 1.3s ease-in-out infinite;
+    }
+
+    @keyframes pulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.35; }
+    }
+
+    .actions {
+      display: flex;
+      gap: 10px;
+      margin-top: 18px;
+      flex-wrap: wrap;
+    }
+
+    button {
+      appearance: none;
+      border: 1px solid transparent;
+      border-radius: 8px;
+      padding: 9px 18px;
+      font-family: inherit;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background-color 0.15s ease, opacity 0.15s ease, border-color 0.15s ease;
+    }
+
+    button:focus-visible,
+    input:focus-visible {
+      outline: 2px solid var(--focus);
+      outline-offset: 2px;
+    }
+
+    button:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    .btn-start {
+      background: var(--primary);
+      color: var(--primary-text);
+    }
+
+    .btn-start:hover:not(:disabled) {
+      background: var(--primary-hover);
+    }
+
+    .btn-stop {
+      background: var(--danger);
+      color: var(--danger-text);
+    }
+
+    .btn-stop:hover:not(:disabled) {
+      background: var(--danger-hover);
+    }
+
+    .btn-secondary {
+      background: var(--surface-muted);
+      color: var(--text);
+      border-color: var(--border);
+    }
+
+    .btn-secondary:hover:not(:disabled) {
+      border-color: var(--text-muted);
+    }
+
+    .banner {
+      margin-top: 14px;
+      padding: 10px 12px;
+      border-radius: 8px;
+      font-size: 13px;
+      border: 1px solid;
+      word-break: break-word;
+    }
+
+    .banner[hidden] {
+      display: none;
+    }
+
+    .banner-error {
+      background: var(--error-bg);
+      border-color: var(--error-border);
+      color: var(--error-text);
+    }
+
+    .banner-ok {
+      background: var(--ok-bg);
+      border-color: var(--ok-border);
+      color: var(--ok-text);
+    }
+
+    .console-form {
+      display: flex;
+      gap: 8px;
+      margin-top: 14px;
+    }
+
+    .console-input {
+      flex: 1;
+      min-width: 0;
+      padding: 9px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface-muted);
+      color: var(--text);
+      font-family: var(--mono);
+      font-size: 14px;
+    }
+
+    .console-input:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+
+    .hint {
+      margin: 10px 0 0;
+      font-size: 13px;
+      color: var(--text-muted);
+    }
+
+    .history {
+      margin: 14px 0 0;
+      padding: 0;
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .history:empty {
+      display: none;
+    }
+
+    .history-item {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 10px;
+      padding: 8px 10px;
+      border-radius: 6px;
+      font-size: 13px;
+      background: var(--surface-muted);
+      border: 1px solid var(--border);
+    }
+
+    .history-item.is-error {
+      background: var(--error-bg);
+      border-color: var(--error-border);
+      color: var(--error-text);
+    }
+
+    .history-cmd {
+      font-family: var(--mono);
+      word-break: break-word;
+    }
+
+    .history-meta {
+      font-size: 12px;
+      color: var(--text-muted);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .history-item.is-error .history-meta {
+      color: var(--error-text);
+    }
+
+    .logs-controls {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .logs-status {
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    .btn-jump {
+      padding: 4px 10px;
+      font-size: 12px;
+      border-radius: 999px;
+      background: var(--surface-muted);
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
+
+    .btn-jump[hidden] {
+      display: none;
+    }
+
+    .btn-jump:hover:not(:disabled) {
+      border-color: var(--text-muted);
+    }
+
+    .log-output {
+      margin: 14px 0 0;
+      padding: 12px;
+      height: clamp(260px, 48vh, 420px);
+      overflow-y: auto;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface-muted);
+      font-family: var(--mono);
+      font-size: 12.5px;
+      line-height: 1.5;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .log-empty {
+      color: var(--text-muted);
+      font-style: italic;
+    }
+
+    .log-line {
+      display: block;
+    }
+
+    .log-line.is-command {
+      color: var(--primary);
+      font-weight: 600;
+    }
+
+    @media (max-width: 600px) {
+      .card {
+        padding: 16px;
+      }
+
+      .console-form {
+        flex-direction: column;
+      }
+
+      .console-input {
+        font-size: 16px;
+        min-height: 42px;
+      }
+
+      button {
+        min-height: 42px;
+      }
+
+      .btn-jump {
+        min-height: 30px;
+      }
+
+      .actions > button {
+        flex: 1 1 120px;
+      }
+
+      .log-output {
+        height: clamp(240px, 45vh, 360px);
+        font-size: 12px;
+        padding: 10px;
+      }
+    }
+
+    @media (min-width: 960px) {
+      .container {
+        max-width: 1180px;
+      }
+
+      .workspace {
+        display: grid;
+        grid-template-columns: minmax(320px, 380px) minmax(0, 1fr);
+        gap: 16px;
+        align-items: stretch;
+      }
+
+      .logs-card {
+        display: flex;
+        flex-direction: column;
+        min-height: 520px;
+      }
+
+      .log-output {
+        flex: 1;
+        height: auto;
+        min-height: 380px;
+        max-height: 72vh;
+      }
+    }
+
+    @media (min-width: 1440px) {
+      .container {
+        max-width: 1360px;
+      }
+
+      .workspace {
+        grid-template-columns: 400px minmax(0, 1fr);
+      }
+    }
+  </style>
+</head>
+<body>
+  <main class="container">
+    <header>
+      <div class="brand">
+        <h1>Portunus</h1>
+        <p class="subtitle">PaperMC server control</p>
+      </div>
+      <div id="poll-badge" class="poll-badge" title="Polls /server/status every 2 seconds">
+        <span class="poll-dot" aria-hidden="true"></span>
+        <span id="poll-text">Connecting…</span>
+      </div>
+    </header>
+
+    <div class="workspace">
+      <div class="controls-column">
+        <section class="card" aria-labelledby="status-heading">
+          <div class="card-header">
+            <h2 id="status-heading" class="card-title">Server Status</h2>
+            <div id="status-pill" class="status-pill" data-state="stopped" aria-live="polite">
+              <span class="status-dot" aria-hidden="true"></span>
+              <span id="status-text">stopped</span>
+            </div>
+          </div>
+
+          <div class="actions">
+            <button id="start-btn" type="button" class="btn-start" disabled>Start</button>
+            <button id="stop-btn" type="button" class="btn-stop" disabled>Stop</button>
+          </div>
+
+          <div id="last-error-banner" class="banner banner-error" role="alert" hidden></div>
+          <div id="action-error-banner" class="banner banner-error" role="alert" hidden></div>
+        </section>
+
+        <section class="card" aria-labelledby="console-heading">
+          <h2 id="console-heading" class="card-title">Console</h2>
+          <form id="console-form" class="console-form">
+            <input
+              id="console-input"
+              class="console-input"
+              type="text"
+              placeholder="say hello"
+              autocomplete="off"
+              spellcheck="false"
+              aria-label="Console command"
+              disabled
+            >
+            <button id="send-btn" type="submit" class="btn-secondary" disabled>Send</button>
+          </form>
+          <p id="console-hint" class="hint">
+            Server must be running to send console commands. Use the Stop button to stop the server.
+          </p>
+          <ul id="history-list" class="history" aria-live="polite"></ul>
+        </section>
+      </div>
+
+      <section class="card logs-card" aria-labelledby="logs-heading">
+        <div class="card-header">
+          <h2 id="logs-heading" class="card-title">Live Logs</h2>
+          <div class="logs-controls">
+            <button id="jump-bottom-btn" type="button" class="btn-jump" hidden>Jump to bottom</button>
+            <span id="logs-status" class="logs-status">Connecting…</span>
+          </div>
+        </div>
+        <div id="log-output" class="log-output" role="log" aria-live="off">
+          <span class="log-empty">No server output yet. Start the server to see live logs.</span>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <script>
+    (function () {
+      const POLL_INTERVAL_MS = 2000;
+      const MAX_HISTORY_ITEMS = 8;
+      const MAX_LOG_LINES = 1000;
+
+      const pollBadge = document.getElementById("poll-badge");
+      const pollText = document.getElementById("poll-text");
+      const statusPill = document.getElementById("status-pill");
+      const statusText = document.getElementById("status-text");
+      const startBtn = document.getElementById("start-btn");
+      const stopBtn = document.getElementById("stop-btn");
+      const lastErrorBanner = document.getElementById("last-error-banner");
+      const actionErrorBanner = document.getElementById("action-error-banner");
+      const consoleForm = document.getElementById("console-form");
+      const consoleInput = document.getElementById("console-input");
+      const sendBtn = document.getElementById("send-btn");
+      const consoleHint = document.getElementById("console-hint");
+      const historyList = document.getElementById("history-list");
+      const logOutput = document.getElementById("log-output");
+      const logsStatus = document.getElementById("logs-status");
+      const jumpBottomBtn = document.getElementById("jump-bottom-btn");
+
+      let currentState = "stopped";
+      let actionInFlight = false;
+      const sentHistory = [];
+      let historyCursor = -1;
+      let autoScroll = true;
+      let hasLogLines = false;
+
+      function setBanner(el, message) {
+        if (message) {
+          el.textContent = message;
+          el.hidden = false;
+        } else {
+          el.textContent = "";
+          el.hidden = true;
+        }
+      }
+
+      function updateControls() {
+        startBtn.disabled = actionInFlight || currentState !== "stopped";
+        stopBtn.disabled = actionInFlight || currentState !== "running";
+
+        const canSend = currentState === "running";
+        consoleInput.disabled = !canSend;
+        sendBtn.disabled = !canSend || actionInFlight;
+        consoleHint.textContent = canSend
+          ? "Send a server command (without needing a leading /). Use the Stop button to stop the server."
+          : "Server must be running to send console commands. Use the Stop button to stop the server.";
+      }
+
+      function applyStatus(data) {
+        currentState = data.status || "stopped";
+        statusPill.dataset.state = currentState;
+        statusText.textContent = currentState;
+
+        if (data.last_error) {
+          setBanner(lastErrorBanner, "Last error: " + data.last_error);
+        } else {
+          setBanner(lastErrorBanner, "");
+        }
+
+        pollBadge.classList.remove("offline");
+        pollText.textContent = "Live · 2s";
+        updateControls();
+      }
+
+      async function fetchStatus() {
+        try {
+          const resp = await fetch("/server/status", { cache: "no-store" });
+          const data = await resp.json();
+          if (!resp.ok) {
+            throw new Error(data.error || ("HTTP " + resp.status));
+          }
+          applyStatus(data);
+        } catch (err) {
+          pollBadge.classList.add("offline");
+          pollText.textContent = "Disconnected";
+        }
+      }
+
+      async function postJson(url, payload) {
+        const resp = await fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload || {})
+        });
+        const data = await resp.json().catch(function () { return {}; });
+        if (!resp.ok) {
+          throw new Error(data.error || ("Request failed (HTTP " + resp.status + ")"));
+        }
+        return data;
+      }
+
+      function appendHistory(command, errorMessage) {
+        const li = document.createElement("li");
+        li.className = "history-item" + (errorMessage ? " is-error" : "");
+
+        const cmdSpan = document.createElement("span");
+        cmdSpan.className = "history-cmd";
+        cmdSpan.textContent = errorMessage ? (command + " — " + errorMessage) : command;
+
+        const metaSpan = document.createElement("span");
+        metaSpan.className = "history-meta";
+        metaSpan.textContent = errorMessage ? "Rejected" : "Sent";
+
+        li.appendChild(cmdSpan);
+        li.appendChild(metaSpan);
+        historyList.prepend(li);
+
+        while (historyList.children.length > MAX_HISTORY_ITEMS) {
+          historyList.removeChild(historyList.lastElementChild);
+        }
+      }
+
+      startBtn.addEventListener("click", async function () {
+        actionInFlight = true;
+        setBanner(actionErrorBanner, "");
+        updateControls();
+        try {
+          const data = await postJson("/server/start", {});
+          applyStatus(data);
+        } catch (err) {
+          setBanner(actionErrorBanner, err.message);
+        } finally {
+          actionInFlight = false;
+          updateControls();
+        }
+      });
+
+      stopBtn.addEventListener("click", async function () {
+        actionInFlight = true;
+        setBanner(actionErrorBanner, "");
+        updateControls();
+        try {
+          const data = await postJson("/server/stop", {});
+          applyStatus(data);
+        } catch (err) {
+          setBanner(actionErrorBanner, err.message);
+        } finally {
+          actionInFlight = false;
+          updateControls();
+        }
+      });
+
+      consoleForm.addEventListener("submit", async function (event) {
+        event.preventDefault();
+        const raw = consoleInput.value;
+        if (!raw.trim() || currentState !== "running" || actionInFlight) {
+          return;
+        }
+
+        actionInFlight = true;
+        setBanner(actionErrorBanner, "");
+        updateControls();
+
+        try {
+          await postJson("/server/command", { command: raw });
+          sentHistory.unshift(raw);
+          historyCursor = -1;
+          appendHistory(raw, null);
+          consoleInput.value = "";
+        } catch (err) {
+          appendHistory(raw, err.message);
+        } finally {
+          actionInFlight = false;
+          updateControls();
+          if (!consoleInput.disabled) {
+            consoleInput.focus();
+          }
+        }
+      });
+
+      consoleInput.addEventListener("keydown", function (event) {
+        if (event.key === "ArrowUp") {
+          if (historyCursor + 1 < sentHistory.length) {
+            event.preventDefault();
+            historyCursor += 1;
+            consoleInput.value = sentHistory[historyCursor];
+          }
+        } else if (event.key === "ArrowDown") {
+          if (historyCursor > 0) {
+            event.preventDefault();
+            historyCursor -= 1;
+            consoleInput.value = sentHistory[historyCursor];
+          } else if (historyCursor === 0) {
+            event.preventDefault();
+            historyCursor = -1;
+            consoleInput.value = "";
+          }
+        }
+      });
+
+      function resetLogsPlaceholder() {
+        logOutput.innerHTML = "";
+        const empty = document.createElement("span");
+        empty.className = "log-empty";
+        empty.textContent = "No server output yet. Start the server to see live logs.";
+        logOutput.appendChild(empty);
+        hasLogLines = false;
+      }
+
+      function scrollLogsToBottom() {
+        logOutput.scrollTop = logOutput.scrollHeight;
+      }
+
+      function appendLogLine(line) {
+        if (!hasLogLines) {
+          logOutput.innerHTML = "";
+          hasLogLines = true;
+        }
+
+        const span = document.createElement("span");
+        span.className = line.startsWith("> ") ? "log-line is-command" : "log-line";
+        span.textContent = line;
+        logOutput.appendChild(span);
+
+        while (logOutput.children.length > MAX_LOG_LINES) {
+          logOutput.removeChild(logOutput.firstElementChild);
+        }
+
+        if (autoScroll) {
+          scrollLogsToBottom();
+        }
+      }
+
+      logOutput.addEventListener("scroll", function () {
+        const distanceFromBottom =
+          logOutput.scrollHeight - logOutput.scrollTop - logOutput.clientHeight;
+        autoScroll = distanceFromBottom <= 16;
+        jumpBottomBtn.hidden = autoScroll;
+      });
+
+      jumpBottomBtn.addEventListener("click", function () {
+        autoScroll = true;
+        jumpBottomBtn.hidden = true;
+        scrollLogsToBottom();
+      });
+
+      function connectLogStream() {
+        const source = new EventSource("/server/logs/stream");
+        source.onopen = function () {
+          logsStatus.textContent = "Streaming";
+          resetLogsPlaceholder();
+        };
+        source.onmessage = function (event) {
+          appendLogLine(event.data);
+        };
+        source.onerror = function () {
+          logsStatus.textContent = "Reconnecting…";
+        };
+      }
+
+      fetchStatus();
+      setInterval(fetchStatus, POLL_INTERVAL_MS);
+      connectLogStream();
+    })();
+  </script>
+</body>
+</html>
