@@ -2,98 +2,55 @@ use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{ChildStdin, Command, Stdio};
+use std::process::ChildStdin;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 
+use crate::container::{
+    canonicalize_dir, container_name_for_dir, ContainerRunConfig, ContainerRuntime, PodmanRuntime,
+    SystemCommandRunner, DEFAULT_JAVA_IMAGE, MINECRAFT_PORT,
+};
 use crate::papermc::PaperClient;
 
-const CONTROL_FILE_NAME: &str = ".portunus.control";
+const GRACEFUL_STOP_TIMEOUT_SECS: u64 = 60;
 const STOP_TIMEOUT_SECS: u64 = 120;
 const DEFAULT_MIN_JAVA_VERSION: u32 = 25;
 
-pub fn check_java() -> Result<(PathBuf, Option<u32>)> {
-    let java_bin = find_java_binary();
-    check_java_at(&java_bin)
-}
-
-fn check_java_at(java_bin: &Path) -> Result<(PathBuf, Option<u32>)> {
-    let output = Command::new(java_bin)
-        .arg("-version")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output();
-
-    match output {
-        Ok(out) if out.status.success() => {
-            let combined = format!(
-                "{}\n{}",
-                String::from_utf8_lossy(&out.stderr),
-                String::from_utf8_lossy(&out.stdout)
-            );
-            let major = parse_java_major_version(&combined);
-            Ok((java_bin.to_path_buf(), major))
-        }
-        Ok(out) => {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            bail!(
-                "Java check failed (exit code {:?}): {}",
-                out.status.code(),
-                stderr.trim()
-            );
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            bail!(
-                "Java was not found on your PATH. Paper requires Java (Java {DEFAULT_MIN_JAVA_VERSION} or newer for the latest Paper) to run. Please install Java and try again."
-            );
-        }
-        Err(err) => Err(err).context("Failed to run `java -version`"),
+fn control_dir_from_env(xdg_runtime_dir: Option<&str>) -> PathBuf {
+    match xdg_runtime_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(dir) => PathBuf::from(dir).join("portunus"),
+        None => std::env::temp_dir().join("portunus"),
     }
 }
 
-fn parse_java_major_version(output: &str) -> Option<u32> {
-    let start = output.find('"')? + 1;
-    let rest = &output[start..];
-    let end = rest.find('"')?;
-    let version_str = &rest[..end];
-
-    let mut parts = version_str.split(['.', '-', '_', '+']);
-    let first: u32 = parts.next()?.parse().ok()?;
-    if first == 1 {
-        parts.next()?.parse().ok()
-    } else {
-        Some(first)
-    }
+fn control_file_path_for_dir(dir: &Path) -> Result<PathBuf> {
+    let container_name = container_name_for_dir(dir)?;
+    let xdg = std::env::var("XDG_RUNTIME_DIR").ok();
+    Ok(control_dir_from_env(xdg.as_deref()).join(format!("{container_name}.control")))
 }
 
-fn validate_java_version(detected: Option<u32>, required: u32, mc_version: &str) -> Result<()> {
+fn validate_java_version(
+    detected: Option<u32>,
+    required: u32,
+    mc_version: &str,
+    image: &str,
+) -> Result<()> {
     match detected {
         Some(major) if major < required => {
             bail!(
-                "Java {major} is too old for Paper {mc_version} (requires Java {required} or newer). Please upgrade Java and try again."
+                "Container image '{image}' has Java {major}, which is too old for Paper {mc_version} (requires Java {required} or newer)."
             );
         }
         None => {
             bail!(
-                "Could not determine Java version from `java -version` output (Paper {mc_version} requires Java {required} or newer). Please ensure a supported Java installation is on your PATH."
+                "Could not determine Java version in container image '{image}' from `java -version` output (Paper {mc_version} requires Java {required} or newer)."
             );
         }
         Some(_) => Ok(()),
     }
-}
-
-fn find_java_binary() -> PathBuf {
-    let exe_name = if cfg!(windows) { "java.exe" } else { "java" };
-    if let Ok(java_home) = std::env::var("JAVA_HOME") {
-        let candidate = PathBuf::from(java_home).join("bin").join(exe_name);
-        if candidate.is_file() {
-            return candidate;
-        }
-    }
-    PathBuf::from(exe_name)
 }
 
 fn generate_control_token() -> Result<String> {
@@ -104,6 +61,17 @@ fn generate_control_token() -> Result<String> {
 }
 
 fn write_control_file(path: &Path, port: u16, token: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).with_context(|| {
+            format!("Failed to create control directory '{}'", parent.display())
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+    }
+
     let mut opts = OpenOptions::new();
     opts.write(true).create(true).truncate(true);
 
@@ -179,36 +147,65 @@ fn send_stop_command(stdin_handle: &Arc<Mutex<Option<ChildStdin>>>) -> Result<()
 }
 
 pub fn start_server(dir: &Path, mc_version: Option<&str>) -> Result<()> {
-    let control_path = dir.join(CONTROL_FILE_NAME);
-    if control_path.exists() {
-        let running = match read_control_file(&control_path) {
-            Ok((port, _)) => TcpStream::connect_timeout(
-                &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
-                Duration::from_secs(1),
-            )
-            .is_ok(),
-            Err(_) => false,
-        };
+    let runtime = Arc::new(PodmanRuntime::new(SystemCommandRunner));
+    start_server_with_runtime(dir, mc_version, runtime)
+}
 
-        if running {
-            bail!("A server is already running in '{}'.", dir.display());
+fn start_server_with_runtime<R: ContainerRuntime + 'static>(
+    dir: &Path,
+    mc_version: Option<&str>,
+    runtime: Arc<R>,
+) -> Result<()> {
+    if dir.exists() {
+        let existing_control_path = control_file_path_for_dir(dir)?;
+        if existing_control_path.exists() {
+            let running = match read_control_file(&existing_control_path) {
+                Ok((port, _)) => TcpStream::connect_timeout(
+                    &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+                    Duration::from_secs(1),
+                )
+                .is_ok(),
+                Err(_) => false,
+            };
+
+            if running {
+                bail!("A server is already running in '{}'.", dir.display());
+            }
+            let _ = fs::remove_file(&existing_control_path);
         }
-        let _ = fs::remove_file(&control_path);
     }
 
-    let (java_bin, detected_java_version) = check_java()?;
+    runtime.preflight()?;
 
     let client = PaperClient::new()?;
     let build = client.resolve_latest_stable(mc_version)?;
     let required_java = build.min_java_version.unwrap_or(DEFAULT_MIN_JAVA_VERSION);
-    validate_java_version(detected_java_version, required_java, &build.mc_version)?;
+    let detected_java_version = runtime.check_image_java_version(DEFAULT_JAVA_IMAGE)?;
+    validate_java_version(
+        detected_java_version,
+        required_java,
+        &build.mc_version,
+        DEFAULT_JAVA_IMAGE,
+    )?;
 
     ensure_server_dir_and_eula(dir)?;
     let jar_path = client.download_jar(&build, dir)?;
     let jar_name = jar_path
         .file_name()
         .context("Downloaded JAR path has no filename")?
-        .to_os_string();
+        .to_string_lossy()
+        .into_owned();
+
+    let host_dir = canonicalize_dir(dir)?;
+    let container_name = container_name_for_dir(&host_dir)?;
+    let control_path = control_file_path_for_dir(&host_dir)?;
+    let config = ContainerRunConfig {
+        container_name: container_name.clone(),
+        host_dir,
+        image: DEFAULT_JAVA_IMAGE.to_string(),
+        jar_name,
+        port: MINECRAFT_PORT,
+    };
 
     let listener = TcpListener::bind("127.0.0.1:0")
         .context("Failed to bind local control socket on 127.0.0.1")?;
@@ -223,27 +220,20 @@ pub fn start_server(dir: &Path, mc_version: Option<&str>) -> Result<()> {
     let token = generate_control_token()?;
     write_control_file(&control_path, control_port, &token)?;
 
+    // Clean up any stale container with the same name left behind by an earlier crash.
+    let _ = runtime.remove_container_force(&container_name);
+
     println!(
-        "Starting Paper {} (build {}) in '{}'...",
-        build.mc_version,
-        build.build_id,
-        dir.display()
+        "Starting Paper {} (build {}) in container '{}'...",
+        build.mc_version, build.build_id, container_name
     );
 
-    let mut child = match Command::new(&java_bin)
-        .current_dir(dir)
-        .arg("-jar")
-        .arg(&jar_name)
-        .arg("--nogui")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .spawn()
-    {
+    let mut child = match runtime.spawn_server(&config) {
         Ok(child) => child,
         Err(err) => {
             let _ = fs::remove_file(&control_path);
-            return Err(err).context("Failed to start Java process");
+            let _ = runtime.remove_container_force(&container_name);
+            return Err(err);
         }
     };
 
@@ -292,6 +282,8 @@ pub fn start_server(dir: &Path, mc_version: Option<&str>) -> Result<()> {
     let ipc_thread = {
         let stdin_ipc = Arc::clone(&stdin_handle);
         let signal_ipc = Arc::clone(&exited_signal);
+        let runtime_ipc = Arc::clone(&runtime);
+        let container_name_ipc = container_name.clone();
         let expected_cmd = format!("{token} stop");
         thread::spawn(move || loop {
             {
@@ -316,15 +308,25 @@ pub fn start_server(dir: &Path, mc_version: Option<&str>) -> Result<()> {
                         println!("Received stop request; shutting down Paper server...");
                         let _ = send_stop_command(&stdin_ipc);
 
-                        let (lock, cvar) = &*signal_ipc;
-                        if let Ok(mut exited) = lock.lock() {
-                            while !*exited {
-                                exited = match cvar.wait(exited) {
-                                    Ok(guard) => guard,
-                                    Err(_) => break,
-                                };
+                        let exited_gracefully = wait_for_exit(
+                            &signal_ipc,
+                            Duration::from_secs(GRACEFUL_STOP_TIMEOUT_SECS),
+                        );
+
+                        if !exited_gracefully {
+                            eprintln!(
+                                "Server did not exit within {GRACEFUL_STOP_TIMEOUT_SECS}s; running `podman stop {container_name_ipc}`..."
+                            );
+                            let _ = runtime_ipc.stop_container(&container_name_ipc);
+                            if !wait_for_exit(&signal_ipc, Duration::from_secs(5)) {
+                                eprintln!(
+                                    "Container '{container_name_ipc}' still running; running `podman rm -f {container_name_ipc}`..."
+                                );
+                                let _ = runtime_ipc.remove_container_force(&container_name_ipc);
+                                let _ = wait_for_exit(&signal_ipc, Duration::from_secs(5));
                             }
                         }
+
                         let _ = stream.write_all(b"stopped\n");
                         let _ = stream.flush();
                         break;
@@ -340,7 +342,7 @@ pub fn start_server(dir: &Path, mc_version: Option<&str>) -> Result<()> {
 
     let status = child
         .wait()
-        .context("Failed while waiting for Paper server")?;
+        .context("Failed while waiting for Paper server container")?;
 
     // Drop stdin handle so nothing else tries to write to the exited process.
     if let Ok(mut guard) = stdin_handle.lock() {
@@ -360,15 +362,42 @@ pub fn start_server(dir: &Path, mc_version: Option<&str>) -> Result<()> {
     let _ = ipc_thread.join();
 
     if !status.success() {
-        bail!("Paper server exited with status: {status}");
+        let _ = runtime.remove_container_force(&container_name);
+        bail!("Paper server container exited with status: {status}");
     }
 
     println!("Paper server exited cleanly.");
     Ok(())
 }
 
+fn wait_for_exit(signal: &Arc<(Mutex<bool>, Condvar)>, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    let (lock, cvar) = &**signal;
+    if let Ok(mut exited) = lock.lock() {
+        while !*exited {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (guard, wait_result) = match cvar.wait_timeout(exited, remaining) {
+                Ok(res) => res,
+                Err(_) => return false,
+            };
+            exited = guard;
+            if wait_result.timed_out() && !*exited {
+                return false;
+            }
+        }
+        return true;
+    }
+    false
+}
+
 pub fn stop_server(dir: &Path) -> Result<()> {
-    let control_path = dir.join(CONTROL_FILE_NAME);
+    if !dir.exists() {
+        bail!("No running server found in '{}'.", dir.display());
+    }
+    let control_path = control_file_path_for_dir(dir)?;
     if !control_path.exists() {
         bail!("No running server found in '{}'.", dir.display());
     }
@@ -456,48 +485,21 @@ mod tests {
     }
 
     #[test]
-    fn check_java_errors_when_binary_missing() {
-        let err = check_java_at(Path::new("/nonexistent/portunus-missing-java")).unwrap_err();
-        let msg = err.to_string();
-        assert!(msg.contains("Java was not found"));
-        assert!(msg.contains("Java 25"));
-    }
-
-    #[test]
-    fn parse_java_major_version_handles_common_formats() {
-        assert_eq!(
-            parse_java_major_version("openjdk version \"25.0.5.1\" 2026-11-17"),
-            Some(25)
-        );
-        assert_eq!(
-            parse_java_major_version("openjdk version \"21.0.2\" 2024-01-16"),
-            Some(21)
-        );
-        assert_eq!(
-            parse_java_major_version("openjdk version \"25-ea\" 2025-09-16"),
-            Some(25)
-        );
-        assert_eq!(
-            parse_java_major_version("java version \"1.8.0_402\""),
-            Some(8)
-        );
-        assert_eq!(parse_java_major_version("no version here"), None);
-    }
-
-    #[test]
     fn validate_java_version_rejects_too_old_and_accepts_sufficient() {
-        let err = validate_java_version(Some(21), 25, "26.3").unwrap_err();
+        let err = validate_java_version(Some(21), 25, "26.3", DEFAULT_JAVA_IMAGE).unwrap_err();
         let msg = err.to_string();
-        assert!(msg.contains("Java 21 is too old for Paper 26.3"));
+        assert!(msg.contains("has Java 21"));
+        assert!(msg.contains("too old for Paper 26.3"));
         assert!(msg.contains("requires Java 25 or newer"));
 
-        assert!(validate_java_version(Some(25), 25, "26.3").is_ok());
-        assert!(validate_java_version(Some(26), 25, "26.3").is_ok());
+        assert!(validate_java_version(Some(25), 25, "26.3", DEFAULT_JAVA_IMAGE).is_ok());
+        assert!(validate_java_version(Some(26), 25, "26.3", DEFAULT_JAVA_IMAGE).is_ok());
 
         let unparseable_err = validate_java_version(
-            parse_java_major_version("unparseable java output"),
+            crate::container::parse_java_major_version("unparseable java output"),
             25,
             "26.3",
+            DEFAULT_JAVA_IMAGE,
         )
         .unwrap_err();
         let unparseable_msg = unparseable_err.to_string();
@@ -506,12 +508,45 @@ mod tests {
     }
 
     #[test]
-    fn control_file_roundtrip_and_token_generation() {
-        let tmp = std::env::temp_dir().join(format!("portunus-ctrl-test-{}", std::process::id()));
+    fn control_dir_prefers_xdg_runtime_dir_and_falls_back_to_temp_dir() {
+        assert_eq!(
+            control_dir_from_env(Some("/run/user/1000")),
+            PathBuf::from("/run/user/1000/portunus")
+        );
+        assert_eq!(
+            control_dir_from_env(Some("  ")),
+            std::env::temp_dir().join("portunus")
+        );
+        assert_eq!(
+            control_dir_from_env(None),
+            std::env::temp_dir().join("portunus")
+        );
+    }
+
+    #[test]
+    fn control_file_path_is_outside_server_dir() {
+        let tmp = std::env::temp_dir().join(format!("portunus-ctrlpath-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
 
-        let path = tmp.join(CONTROL_FILE_NAME);
+        let ctrl_path = control_file_path_for_dir(&tmp).unwrap();
+        let canonical_tmp = canonicalize_dir(&tmp).unwrap();
+        assert!(!ctrl_path.starts_with(&canonical_tmp));
+        assert!(ctrl_path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .ends_with(".control"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn control_file_roundtrip_and_token_generation() {
+        let tmp = std::env::temp_dir().join(format!("portunus-ctrl-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+
+        let path = tmp.join("nested").join("portunus-abc.control");
         let token = generate_control_token().unwrap();
         assert_eq!(token.len(), 64);
 

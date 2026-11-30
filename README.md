@@ -6,7 +6,7 @@ Currently in early development, **Portunus** can download, start, and gracefully
 
 ## Usage
 
-Requires Java (Java 25 or newer for the latest PaperMC releases).
+Requires rootless [Podman](https://podman.io/docs/installation) (no Java installation is needed on the host).
 
 ```bash
 # Download (if needed) and start the latest stable Paper server in ./server
