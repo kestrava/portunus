@@ -1,7 +1,9 @@
 use std::fs;
+use std::future::Future;
 use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,6 +16,7 @@ use tokio::sync::oneshot;
 use crate::daemon::{DaemonController, ServerState};
 
 pub const MAX_PACKET_SIZE: usize = 4096;
+pub const MAX_STATUS_RESPONSE_SIZE: usize = 256 * 1024;
 pub const READ_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_MAX_PLAYERS: u32 = 20;
 pub const SLEEPING_MOTD: &str = "Sleeping - join to wake up";
@@ -312,6 +315,64 @@ pub fn read_max_players(dir: &Path) -> u32 {
     }
 
     DEFAULT_MAX_PLAYERS
+}
+
+pub type PingFuture = Pin<Box<dyn Future<Output = Result<u32>> + Send>>;
+
+pub trait PlayerCountPinger: Send + Sync {
+    fn ping_online_players(&self, addr: SocketAddr) -> PingFuture;
+}
+
+pub struct MinecraftStatusPinger;
+
+impl PlayerCountPinger for MinecraftStatusPinger {
+    fn ping_online_players(&self, addr: SocketAddr) -> PingFuture {
+        Box::pin(query_online_players(addr))
+    }
+}
+
+pub async fn query_online_players(addr: SocketAddr) -> Result<u32> {
+    let mut stream = tokio::time::timeout(READ_TIMEOUT, TcpStream::connect(addr))
+        .await
+        .context("Timed out connecting to Minecraft server for status ping")?
+        .with_context(|| format!("Failed to connect to Minecraft server at {addr}"))?;
+
+    let mut handshake_payload = Vec::new();
+    write_varint(&mut handshake_payload, -1);
+    write_mc_string(&mut handshake_payload, &addr.ip().to_string());
+    handshake_payload.extend_from_slice(&addr.port().to_be_bytes());
+    write_varint(&mut handshake_payload, 1);
+
+    let handshake = build_packet(0x00, &handshake_payload);
+    let status_req = build_packet(0x00, &[]);
+
+    tokio::time::timeout(READ_TIMEOUT, async {
+        stream.write_all(&handshake).await?;
+        stream.write_all(&status_req).await?;
+        stream.flush().await?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("Timed out sending status ping to Minecraft server")??;
+
+    let Some(resp_bytes) =
+        read_packet_with_timeout(&mut stream, MAX_STATUS_RESPONSE_SIZE, READ_TIMEOUT).await?
+    else {
+        bail!("Minecraft server closed connection before sending status response");
+    };
+
+    let mut cursor = resp_bytes.as_slice();
+    let packet_id = read_varint_slice(&mut cursor)?;
+    if packet_id != 0x00 {
+        bail!("Expected status response packet ID 0x00, got 0x{packet_id:02x}");
+    }
+    let json_str = read_mc_string(&mut cursor, MAX_STATUS_RESPONSE_SIZE)?;
+    let parsed: serde_json::Value =
+        serde_json::from_str(&json_str).context("Failed to parse status response JSON")?;
+    let online = parsed["players"]["online"]
+        .as_u64()
+        .context("Status response JSON missing players.online")?;
+    u32::try_from(online).context("players.online exceeds u32 range")
 }
 
 pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
@@ -790,6 +851,7 @@ mod tests {
             }),
             Duration::from_secs(5),
             Some("127.0.0.1:0".parse().unwrap()),
+            None,
         ));
 
         controller.ensure_sleep_listener().await.unwrap();
@@ -882,5 +944,46 @@ mod tests {
         controller.shutdown().await;
         assert!(!controller.status().sleeping);
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn query_online_players_parses_status_response_and_errors_when_closed() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let hs = read_packet(&mut stream, MAX_PACKET_SIZE)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(parse_handshake(&hs).unwrap().next_state, NextState::Status);
+            let req = read_packet(&mut stream, MAX_PACKET_SIZE)
+                .await
+                .unwrap()
+                .unwrap();
+            parse_status_request(&req).unwrap();
+
+            let json_str = json!({
+                "version": { "name": "Paper", "protocol": 769 },
+                "players": { "max": 20, "online": 3 },
+                "description": { "text": "A Minecraft Server" }
+            })
+            .to_string();
+            let mut payload = Vec::new();
+            write_mc_string(&mut payload, &json_str);
+            stream
+                .write_all(&build_packet(0x00, &payload))
+                .await
+                .unwrap();
+            stream.flush().await.unwrap();
+        });
+
+        let count = query_online_players(addr).await.unwrap();
+        assert_eq!(count, 3);
+        server.await.unwrap();
+
+        // Port is now closed; query_online_players should return Err.
+        assert!(query_online_players(addr).await.is_err());
     }
 }

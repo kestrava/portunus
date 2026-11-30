@@ -239,6 +239,36 @@
       display: none;
     }
 
+    .status-meta {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-top: 12px;
+    }
+
+    .status-meta:empty,
+    .status-meta[hidden] {
+      display: none;
+    }
+
+    .meta-pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: var(--surface-muted);
+      border: 1px solid var(--border);
+      color: var(--text-muted);
+      font-size: 12px;
+      font-weight: 500;
+      font-family: var(--mono);
+    }
+
+    .meta-pill[hidden] {
+      display: none;
+    }
+
     @keyframes pulse {
       0%, 100% { opacity: 1; }
       50% { opacity: 0.35; }
@@ -557,6 +587,11 @@
             </div>
           </div>
 
+          <div id="status-meta" class="status-meta" hidden>
+            <span id="players-badge" class="meta-pill" hidden></span>
+            <span id="idle-countdown" class="meta-pill" hidden></span>
+          </div>
+
           <div class="actions">
             <button id="start-btn" type="button" class="btn-start" disabled>Start</button>
             <button id="stop-btn" type="button" class="btn-stop" disabled>Stop</button>
@@ -614,6 +649,9 @@
       const statusPill = document.getElementById("status-pill");
       const statusText = document.getElementById("status-text");
       const sleepingBadge = document.getElementById("sleeping-badge");
+      const statusMeta = document.getElementById("status-meta");
+      const playersBadge = document.getElementById("players-badge");
+      const idleCountdown = document.getElementById("idle-countdown");
       const startBtn = document.getElementById("start-btn");
       const stopBtn = document.getElementById("stop-btn");
       const lastErrorBanner = document.getElementById("last-error-banner");
@@ -661,6 +699,27 @@
         statusPill.dataset.state = currentState;
         statusText.textContent = currentState;
         sleepingBadge.hidden = !data.sleeping;
+
+        const hasPlayers = currentState === "running" && typeof data.online_players === "number";
+        if (hasPlayers) {
+          playersBadge.textContent = data.online_players + (data.online_players === 1 ? " player" : " players");
+          playersBadge.hidden = false;
+        } else {
+          playersBadge.textContent = "";
+          playersBadge.hidden = true;
+        }
+
+        const hasIdle = currentState === "running" && typeof data.idle_seconds_remaining === "number";
+        if (hasIdle) {
+          const mins = Math.ceil(data.idle_seconds_remaining / 60);
+          idleCountdown.textContent = "Sleeping in " + mins + " min";
+          idleCountdown.hidden = false;
+        } else {
+          idleCountdown.textContent = "";
+          idleCountdown.hidden = true;
+        }
+
+        statusMeta.hidden = !hasPlayers && !hasIdle;
 
         if (data.last_error) {
           setBanner(lastErrorBanner, "Last error: " + data.last_error);

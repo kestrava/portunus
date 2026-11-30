@@ -34,6 +34,9 @@ enum Commands {
         /// Listen on port 25565 while stopped and wake the server when a player joins
         #[arg(long)]
         sleep: bool,
+        /// Minutes with 0 players before auto-stopping when --sleep is enabled
+        #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..))]
+        idle_minutes: u64,
     },
     /// Download (if needed) and start the Paper server via the daemon
     Start {
@@ -63,7 +66,8 @@ async fn main() -> ExitCode {
             dir,
             web_port,
             sleep,
-        } => daemon::run_daemon(&dir, &socket_path, web_port, sleep).await,
+            idle_minutes,
+        } => daemon::run_daemon(&dir, &socket_path, web_port, sleep, idle_minutes).await,
         Commands::Start { mc_version } => {
             client::start_command(&socket_path, mc_version.as_deref()).await
         }
