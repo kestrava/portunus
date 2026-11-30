@@ -1,7 +1,7 @@
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
@@ -25,10 +25,98 @@ pub struct CommandStatus {
     pub exit_code: Option<i32>,
 }
 
+pub trait ServerStopSender: Send + Sync + 'static {
+    fn send_stop(&self) -> Result<()>;
+    fn send_command(&self, command: &str) -> Result<()>;
+}
+
+pub struct ChildStopSender {
+    stdin: std::sync::Mutex<Option<ChildStdin>>,
+}
+
+impl ServerStopSender for ChildStopSender {
+    fn send_stop(&self) -> Result<()> {
+        let mut guard = self
+            .stdin
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Server stdin lock poisoned"))?;
+        if let Some(stdin) = guard.as_mut() {
+            stdin
+                .write_all(b"stop\n")
+                .context("Failed to send 'stop' command to server console")?;
+            stdin
+                .flush()
+                .context("Failed to flush 'stop' command to server console")?;
+        }
+        Ok(())
+    }
+
+    fn send_command(&self, command: &str) -> Result<()> {
+        let mut guard = self
+            .stdin
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Server stdin lock poisoned"))?;
+        if let Some(stdin) = guard.as_mut() {
+            stdin
+                .write_all(command.as_bytes())
+                .context("Failed to write command to server console")?;
+            stdin
+                .write_all(b"\n")
+                .context("Failed to write newline to server console")?;
+            stdin
+                .flush()
+                .context("Failed to flush command to server console")?;
+            Ok(())
+        } else {
+            bail!("Server console stdin is closed");
+        }
+    }
+}
+
+pub trait ServerProcess: Send + 'static {
+    fn take_stop_sender(&mut self) -> Option<Box<dyn ServerStopSender>>;
+    fn wait(&mut self) -> Result<CommandStatus>;
+}
+
+pub struct ChildServerProcess {
+    child: Child,
+}
+
+impl ChildServerProcess {
+    pub fn new(child: Child) -> Self {
+        Self { child }
+    }
+}
+
+impl ServerProcess for ChildServerProcess {
+    fn take_stop_sender(&mut self) -> Option<Box<dyn ServerStopSender>> {
+        self.child.stdin.take().map(|stdin| {
+            Box::new(ChildStopSender {
+                stdin: std::sync::Mutex::new(Some(stdin)),
+            }) as Box<dyn ServerStopSender>
+        })
+    }
+
+    fn wait(&mut self) -> Result<CommandStatus> {
+        let status = self
+            .child
+            .wait()
+            .context("Failed while waiting for Paper server container")?;
+        Ok(CommandStatus {
+            success: status.success(),
+            exit_code: status.code(),
+        })
+    }
+}
+
 pub trait CommandRunner: Send + Sync {
     fn output(&self, program: &str, args: &[&str]) -> std::io::Result<CommandOutput>;
     fn run_inherited(&self, program: &str, args: &[&str]) -> std::io::Result<CommandStatus>;
-    fn spawn_interactive(&self, program: &str, args: &[String]) -> std::io::Result<Child>;
+    fn spawn_interactive(
+        &self,
+        program: &str,
+        args: &[String],
+    ) -> std::io::Result<Box<dyn ServerProcess>>;
 }
 
 pub struct SystemCommandRunner;
@@ -63,7 +151,11 @@ impl CommandRunner for SystemCommandRunner {
         })
     }
 
-    fn spawn_interactive(&self, program: &str, args: &[String]) -> std::io::Result<Child> {
+    fn spawn_interactive(
+        &self,
+        program: &str,
+        args: &[String],
+    ) -> std::io::Result<Box<dyn ServerProcess>> {
         let mut cmd = Command::new(program);
         cmd.args(args)
             .stdin(Stdio::piped())
@@ -79,7 +171,8 @@ impl CommandRunner for SystemCommandRunner {
             cmd.process_group(0);
         }
 
-        cmd.spawn()
+        let child = cmd.spawn()?;
+        Ok(Box::new(ChildServerProcess::new(child)))
     }
 }
 
@@ -97,6 +190,7 @@ pub fn build_run_args(config: &ContainerRunConfig) -> Vec<String> {
         "run".to_string(),
         "--rm".to_string(),
         "-i".to_string(),
+        "--log-driver=none".to_string(),
         "--userns=keep-id".to_string(),
         "--name".to_string(),
         config.container_name.clone(),
@@ -145,7 +239,7 @@ pub fn parse_java_major_version(output: &str) -> Option<u32> {
 pub trait ContainerRuntime: Send + Sync {
     fn preflight(&self) -> Result<()>;
     fn check_image_java_version(&self, image: &str) -> Result<Option<u32>>;
-    fn spawn_server(&self, config: &ContainerRunConfig) -> Result<Child>;
+    fn spawn_server(&self, config: &ContainerRunConfig) -> Result<Box<dyn ServerProcess>>;
     fn stop_container(&self, name: &str) -> Result<()>;
     fn remove_container_force(&self, name: &str) -> Result<()>;
 }
@@ -246,7 +340,7 @@ impl<R: CommandRunner> ContainerRuntime for PodmanRuntime<R> {
         Ok(parse_java_major_version(&combined))
     }
 
-    fn spawn_server(&self, config: &ContainerRunConfig) -> Result<Child> {
+    fn spawn_server(&self, config: &ContainerRunConfig) -> Result<Box<dyn ServerProcess>> {
         let args = build_run_args(config);
         self.runner
             .spawn_interactive("podman", &args)
@@ -340,7 +434,11 @@ mod tests {
                 .expect("unexpected run_inherited() call in MockRunner")
         }
 
-        fn spawn_interactive(&self, _program: &str, _args: &[String]) -> std::io::Result<Child> {
+        fn spawn_interactive(
+            &self,
+            _program: &str,
+            _args: &[String],
+        ) -> std::io::Result<Box<dyn ServerProcess>> {
             Err(std::io::Error::new(
                 ErrorKind::Unsupported,
                 "spawn_interactive not mocked",
@@ -366,6 +464,7 @@ mod tests {
                 "run",
                 "--rm",
                 "-i",
+                "--log-driver=none",
                 "--userns=keep-id",
                 "--name",
                 "portunus-abcdef123456",
