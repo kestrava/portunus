@@ -9,7 +9,7 @@ use hyper::body::Bytes;
 use hyper_util::rt::TokioIo;
 use tokio::net::UnixStream;
 
-use crate::daemon::{ErrorResponse, ServerState, StartRequest, StatusResponse};
+use crate::daemon::{ErrorResponse, ServerState, StatusResponse};
 
 const CLIENT_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(120);
@@ -122,13 +122,25 @@ pub async fn status_command(socket_path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub async fn start_command(socket_path: &Path, mc_version: Option<&str>) -> Result<()> {
-    let payload = serde_json::to_vec(&StartRequest {
-        mc_version: mc_version.map(str::to_string),
-    })?;
+fn encode_query_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
 
-    let (code, body) =
-        request_unix_socket(socket_path, Method::POST, "/server/start", Some(payload)).await?;
+pub async fn start_command(socket_path: &Path, mc_version: Option<&str>) -> Result<()> {
+    let uri = match mc_version {
+        Some(v) => format!("/server/start?mc_version={}", encode_query_component(v)),
+        None => "/server/start".to_string(),
+    };
+
+    let (code, body) = request_unix_socket(socket_path, Method::POST, &uri, None).await?;
     if !code.is_success() {
         bail!("{}", parse_error_message(&body, code));
     }

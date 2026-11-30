@@ -6,8 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -399,23 +398,29 @@ async fn handle_status(State(controller): State<Arc<DaemonController>>) -> Json<
     Json(controller.status())
 }
 
-async fn handle_start(State(controller): State<Arc<DaemonController>>, body: Bytes) -> Response {
-    let req: StartRequest = if body.is_empty() {
-        StartRequest::default()
-    } else {
-        match serde_json::from_slice(&body) {
-            Ok(parsed) => parsed,
-            Err(err) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(ErrorResponse {
-                        error: format!("Invalid JSON body: {err}"),
-                    }),
-                )
-                    .into_response();
-            }
+fn validate_mc_version(version: &str) -> bool {
+    !version.is_empty()
+        && version.len() <= 64
+        && version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+async fn handle_start(
+    State(controller): State<Arc<DaemonController>>,
+    Query(req): Query<StartRequest>,
+) -> Response {
+    if let Some(ref version) = req.mc_version {
+        if !validate_mc_version(version) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ErrorResponse {
+                    error: "Invalid mc_version parameter.".to_string(),
+                }),
+            )
+                .into_response();
         }
-    };
+    }
 
     match controller.start(req.mc_version) {
         Ok(status) => (StatusCode::ACCEPTED, Json(status)).into_response(),
