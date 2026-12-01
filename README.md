@@ -10,7 +10,7 @@ Requires rootless [Podman](https://podman.io/docs/installation) (no Java install
 
 ### Running the daemon manually
 
-Start the daemon in one terminal (it listens on `$XDG_RUNTIME_DIR/portunus/portunus.sock` and serves a local web UI on `http://127.0.0.1:8080`, configurable with `--web-port`, and starts no server until requested):
+Start the daemon in one terminal (it listens on `$XDG_RUNTIME_DIR/portunus/portunus.sock` and serves a local web UI on `http://127.0.0.1:8080`, configurable with `--web-port`). Sleep-to-zero mode is enabled by default: while stopped, it listens on port 25565 and wakes the server when a player joins, and auto-stops after `--idle-minutes` (default: `10`) with 0 players. Pass `--no-sleep` to disable sleep-to-zero mode (replacing the old `--sleep` flag):
 
 ```bash
 portunus daemon --dir ./server
@@ -38,7 +38,7 @@ portunus stop
 
 ### Running as a systemd user service (recommended)
 
-Install the `portunus` binary (for example, to `~/.local/bin/portunus`), copy the unit file, and enable the user service:
+Install the `portunus` binary (for example, to `~/.local/bin/portunus`), adjust the `ExecStart` paths in `contrib/systemd/portunus.service` if needed, copy the unit file, and enable the user service:
 
 ```bash
 mkdir -p ~/.config/systemd/user
@@ -53,4 +53,4 @@ To keep the user service running across reboots and while you are logged out, en
 loginctl enable-linger "$USER"
 ```
 
-You can then inspect logs with `journalctl --user -u portunus -f` and control the server with `portunus start`, `portunus status`, and `portunus stop`.
+You can then inspect logs with `journalctl --user -u portunus -f` and control the server with `portunus start`, `portunus status`, `portunus console <command>`, and `portunus stop`.

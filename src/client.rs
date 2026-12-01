@@ -12,6 +12,7 @@ use tokio::net::UnixStream;
 use crate::daemon::{CommandRequest, ErrorResponse, ServerState, StatusResponse};
 
 const CLIENT_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const START_WAIT_TIMEOUT: Duration = Duration::from_secs(300);
 const STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(120);
 
 fn no_daemon_error(socket_path: &Path, err: std::io::Error) -> anyhow::Error {
@@ -135,6 +136,14 @@ fn encode_query_component(input: &str) -> String {
 }
 
 pub async fn start_command(socket_path: &Path, mc_version: Option<&str>) -> Result<()> {
+    start_command_with_timeout(socket_path, mc_version, START_WAIT_TIMEOUT).await
+}
+
+pub async fn start_command_with_timeout(
+    socket_path: &Path,
+    mc_version: Option<&str>,
+    timeout: Duration,
+) -> Result<()> {
     let uri = match mc_version {
         Some(v) => format!("/server/start?mc_version={}", encode_query_component(v)),
         None => "/server/start".to_string(),
@@ -146,8 +155,19 @@ pub async fn start_command(socket_path: &Path, mc_version: Option<&str>) -> Resu
     }
 
     println!("Starting server...");
+    let deadline = tokio::time::Instant::now() + timeout;
     loop {
-        tokio::time::sleep(CLIENT_POLL_INTERVAL).await;
+        if tokio::time::Instant::now() >= deadline {
+            bail!(
+                "Timed out after {}s waiting for the server to start. Check the daemon logs (e.g. `journalctl --user -u portunus` or the web UI) for details.",
+                timeout.as_secs()
+            );
+        }
+        tokio::time::sleep(
+            CLIENT_POLL_INTERVAL
+                .min(deadline.saturating_duration_since(tokio::time::Instant::now())),
+        )
+        .await;
         let resp = fetch_status(socket_path).await?;
         match resp.status {
             ServerState::Running => {
@@ -406,6 +426,79 @@ mod tests {
         if let Some(tx) = shutdown.lock().unwrap().take() {
             let _ = tx.send(());
         }
+        let _ = server_handle.await;
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    struct SlowPreparer {
+        delay: Duration,
+    }
+
+    impl ServerPreparer for SlowPreparer {
+        fn prepare(
+            &self,
+            dir: &Path,
+            _mc_version: Option<&str>,
+            _runtime: &dyn ContainerRuntime,
+        ) -> Result<PreparedServer> {
+            std::thread::sleep(self.delay);
+            Ok(PreparedServer {
+                mc_version: "26.3".to_string(),
+                build_id: 270,
+                container_config: ContainerRunConfig {
+                    container_name: "portunus-client-timeout-test".to_string(),
+                    host_dir: dir.to_path_buf(),
+                    image: DEFAULT_JAVA_IMAGE.to_string(),
+                    jar_name: "paper-26.3-270.jar".to_string(),
+                    port: MINECRAFT_PORT,
+                },
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn client_start_times_out_with_daemon_logs_message() {
+        let tmp =
+            std::env::temp_dir().join(format!("portunus-client-timeout-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let sock_path = tmp.join("portunus.sock");
+
+        let exit_notify = Arc::new(Notify::new());
+        let spawned = Arc::new(AtomicBool::new(false));
+        let runner = ClientTestRunner {
+            spawned,
+            exit_notify,
+        };
+        let controller = Arc::new(DaemonController::new(
+            PathBuf::from("/tmp/portunus-timeout-server"),
+            Arc::new(PodmanRuntime::new(runner)),
+            Arc::new(SlowPreparer {
+                delay: Duration::from_millis(300),
+            }),
+            Duration::from_secs(5),
+        ));
+
+        let listener = bind_unix_socket(&sock_path).unwrap();
+        let app = router(Arc::clone(&controller));
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server_handle = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    let _ = rx.await;
+                })
+                .await
+                .unwrap();
+        });
+
+        let err = start_command_with_timeout(&sock_path, None, Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("Timed out"), "unexpected error: {msg}");
+        assert!(msg.contains("daemon logs"), "unexpected error: {msg}");
+
+        let _ = tx.send(());
         let _ = server_handle.await;
         let _ = fs::remove_dir_all(&tmp);
     }

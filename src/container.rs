@@ -260,6 +260,7 @@ pub trait ContainerRuntime: Send + Sync {
     fn preflight(&self) -> Result<()>;
     fn check_image_java_version(&self, image: &str) -> Result<Option<u32>>;
     fn spawn_server(&self, config: &ContainerRunConfig) -> Result<Box<dyn ServerProcess>>;
+    fn is_container_running(&self, name: &str) -> Result<bool>;
     fn stop_container(&self, name: &str) -> Result<()>;
     fn remove_container_force(&self, name: &str) -> Result<()>;
 }
@@ -365,6 +366,27 @@ impl<R: CommandRunner> ContainerRuntime for PodmanRuntime<R> {
         self.runner
             .spawn_interactive("podman", &args)
             .context("Failed to start Paper server container")
+    }
+
+    fn is_container_running(&self, name: &str) -> Result<bool> {
+        let filter = format!("name=^{name}$");
+        let out = self
+            .runner
+            .output(
+                "podman",
+                &["ps", "--filter", &filter, "--format", "{{.Names}}"],
+            )
+            .with_context(|| format!("Failed to run `podman ps` for '{name}'"))?;
+
+        if !out.success {
+            bail!(
+                "`podman ps` failed (exit code {:?}): {}",
+                out.exit_code,
+                out.stderr.trim()
+            );
+        }
+
+        Ok(out.stdout.lines().any(|line| line.trim() == name))
     }
 
     fn stop_container(&self, name: &str) -> Result<()> {

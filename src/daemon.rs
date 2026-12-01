@@ -24,7 +24,8 @@ use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::{broadcast, Notify};
 
 use crate::container::{
-    ContainerRuntime, PodmanRuntime, ServerStopSender, SystemCommandRunner, MINECRAFT_PORT,
+    container_name_for_dir, ContainerRuntime, PodmanRuntime, ServerStopSender, SystemCommandRunner,
+    MINECRAFT_PORT,
 };
 use crate::server::{DefaultServerPreparer, ServerPreparer, GRACEFUL_STOP_TIMEOUT_SECS};
 use crate::sleep::{
@@ -34,6 +35,9 @@ use crate::sleep::{
 
 pub const LOG_BUFFER_CAPACITY: usize = 1000;
 const LOG_BROADCAST_CAPACITY: usize = 1024;
+pub const MAX_LOG_LINE_BYTES: usize = 8 * 1024;
+const TRUNCATED_LINE_MARKER: &str = " ... [truncated]";
+pub const CONSOLE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const IDLE_POLL_INTERVAL: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -181,7 +185,6 @@ impl IdleTracker {
             }
             Err(_) => {
                 self.online_players = None;
-                self.idle_since = None;
                 false
             }
         }
@@ -214,6 +217,7 @@ pub struct DaemonController {
     sleep_addr: Option<SocketAddr>,
     sleep_listener: tokio::sync::Mutex<Option<ActiveSleepListener>>,
     shutting_down: AtomicBool,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
     inner: Mutex<DaemonInner>,
     state_notify: Arc<Notify>,
     logs: Arc<LogBuffer>,
@@ -238,6 +242,7 @@ impl DaemonController {
         sleep_addr: Option<SocketAddr>,
         idle_timeout: Option<Duration>,
     ) -> Self {
+        let (shutdown_tx, _) = tokio::sync::watch::channel(false);
         Self {
             dir,
             runtime,
@@ -246,6 +251,7 @@ impl DaemonController {
             sleep_addr,
             sleep_listener: tokio::sync::Mutex::new(None),
             shutting_down: AtomicBool::new(false),
+            shutdown_tx,
             inner: Mutex::new(DaemonInner {
                 state: ServerState::Stopped,
                 sleeping: false,
@@ -259,8 +265,46 @@ impl DaemonController {
         }
     }
 
+    pub fn subscribe_shutdown(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
+    }
+
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    pub async fn cleanup_leftover_container(self: &Arc<Self>) {
+        let Ok(name) = container_name_for_dir(&self.dir) else {
+            return;
+        };
+        let runtime = Arc::clone(&self.runtime);
+        let name_for_task = name.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<bool> {
+            if !runtime.is_container_running(&name_for_task)? {
+                return Ok(false);
+            }
+            let _ = runtime.stop_container(&name_for_task);
+            let _ = runtime.remove_container_force(&name_for_task);
+            Ok(true)
+        })
+        .await;
+
+        match result {
+            Ok(Ok(true)) => {
+                let msg = format!(
+                    "Stopped and removed leftover container '{name}' from a previous daemon."
+                );
+                eprintln!("{msg}");
+                self.push_log_line(msg);
+            }
+            Ok(Ok(false)) => {}
+            Ok(Err(err)) => {
+                eprintln!("Warning: failed to check for leftover container '{name}': {err:#}");
+            }
+            Err(err) => {
+                eprintln!("Warning: leftover container cleanup task panicked: {err}");
+            }
+        }
     }
 
     pub async fn ensure_sleep_listener(self: &Arc<Self>) -> Result<()> {
@@ -448,8 +492,16 @@ impl DaemonController {
             }
         };
 
+        if self.cancel_start_if_stopping().await {
+            return;
+        }
+
         // Release the sleep port listener before Podman binds port 25565.
         self.release_sleep_listener().await;
+
+        if self.cancel_start_if_stopping().await {
+            return;
+        }
 
         let container_name = prepared.container_config.container_name.clone();
         let runtime = Arc::clone(&self.runtime);
@@ -505,13 +557,27 @@ impl DaemonController {
             })
         });
 
-        {
+        let stop_requested_during_spawn = {
             let mut guard = self.inner.lock().expect("daemon state lock poisoned");
-            guard.state = ServerState::Running;
-            guard.stop_sender = stop_sender;
+            guard.stop_sender = stop_sender.clone();
             guard.active_container_name = Some(container_name.clone());
-        }
+            if guard.state == ServerState::Stopping || self.shutting_down.load(Ordering::SeqCst) {
+                guard.state = ServerState::Stopping;
+                true
+            } else {
+                guard.state = ServerState::Running;
+                false
+            }
+        };
         self.state_notify.notify_waiters();
+
+        if stop_requested_during_spawn {
+            let controller = Arc::clone(&self);
+            let cname = container_name.clone();
+            tokio::spawn(async move {
+                controller.run_stop_task(stop_sender, Some(cname)).await;
+            });
+        }
 
         // Wait for the container process to exit in a blocking task.
         let wait_result = tokio::task::spawn_blocking(move || process.wait()).await;
@@ -571,14 +637,43 @@ impl DaemonController {
         }
     }
 
-    async fn fail_start(self: &Arc<Self>, msg: String) {
-        eprintln!("Failed to start server: {msg}");
-        {
+    async fn cancel_start_if_stopping(self: &Arc<Self>) -> bool {
+        let should_cancel = {
             let mut guard = self.inner.lock().expect("daemon state lock poisoned");
+            if guard.state == ServerState::Stopping || self.shutting_down.load(Ordering::SeqCst) {
+                guard.state = ServerState::Stopped;
+                guard.stop_sender = None;
+                guard.active_container_name = None;
+                guard.last_error = None;
+                true
+            } else {
+                false
+            }
+        };
+
+        if should_cancel {
+            self.state_notify.notify_waiters();
+            if let Err(err) = self.ensure_sleep_listener().await {
+                eprintln!("Failed to re-bind sleep listener: {err:#}");
+            }
+        }
+        should_cancel
+    }
+
+    async fn fail_start(self: &Arc<Self>, msg: String) {
+        let was_stopping = {
+            let mut guard = self.inner.lock().expect("daemon state lock poisoned");
+            let stopping = guard.state == ServerState::Stopping;
             guard.state = ServerState::Stopped;
             guard.stop_sender = None;
             guard.active_container_name = None;
-            guard.last_error = Some(msg);
+            if !stopping {
+                guard.last_error = Some(msg.clone());
+            }
+            stopping
+        };
+        if !was_stopping {
+            eprintln!("Failed to start server: {msg}");
         }
         self.state_notify.notify_waiters();
 
@@ -588,7 +683,7 @@ impl DaemonController {
     }
 
     pub fn stop(self: &Arc<Self>) -> Result<StatusResponse, (StatusCode, String)> {
-        let (stop_sender, container_name, sleeping) = {
+        let (spawn_stop_task, stop_sender, container_name, sleeping) = {
             let mut guard = self.inner.lock().expect("daemon state lock poisoned");
             match guard.state {
                 ServerState::Stopped => {
@@ -598,10 +693,11 @@ impl DaemonController {
                     ));
                 }
                 ServerState::Starting => {
-                    return Err((
-                        StatusCode::CONFLICT,
-                        "Server is currently starting; please wait.".to_string(),
-                    ));
+                    guard.state = ServerState::Stopping;
+                    if let Some(tracker) = &mut guard.idle_tracker {
+                        tracker.reset();
+                    }
+                    (false, None, None, guard.sleeping)
                 }
                 ServerState::Stopping => {
                     return Ok(StatusResponse {
@@ -618,6 +714,7 @@ impl DaemonController {
                         tracker.reset();
                     }
                     (
+                        true,
                         guard.stop_sender.clone(),
                         guard.active_container_name.clone(),
                         guard.sleeping,
@@ -627,10 +724,12 @@ impl DaemonController {
         };
         self.state_notify.notify_waiters();
 
-        let controller = Arc::clone(self);
-        tokio::spawn(async move {
-            controller.run_stop_task(stop_sender, container_name).await;
-        });
+        if spawn_stop_task {
+            let controller = Arc::clone(self);
+            tokio::spawn(async move {
+                controller.run_stop_task(stop_sender, container_name).await;
+            });
+        }
 
         Ok(StatusResponse {
             status: ServerState::Stopping,
@@ -703,36 +802,44 @@ impl DaemonController {
     pub async fn shutdown(self: &Arc<Self>) {
         self.shutting_down.store(true, Ordering::SeqCst);
         self.release_sleep_listener().await;
-        loop {
-            let state = {
-                let guard = self.inner.lock().expect("daemon state lock poisoned");
-                guard.state
-            };
-            match state {
-                ServerState::Stopped => break,
-                ServerState::Starting => {
-                    let notified = self.state_notify.notified();
-                    let _ = tokio::time::timeout(Duration::from_secs(1), notified).await;
-                }
-                ServerState::Running => {
-                    let _ = self.stop();
-                    let _ = self
-                        .wait_until_stopped(self.graceful_stop_timeout + Duration::from_secs(15))
-                        .await;
-                    break;
-                }
-                ServerState::Stopping => {
-                    let _ = self
-                        .wait_until_stopped(self.graceful_stop_timeout + Duration::from_secs(15))
-                        .await;
-                    break;
-                }
+        let state = {
+            let guard = self.inner.lock().expect("daemon state lock poisoned");
+            guard.state
+        };
+        match state {
+            ServerState::Stopped => {}
+            ServerState::Starting => {
+                let _ = self.stop();
+                let _ = self
+                    .wait_until_stopped(self.graceful_stop_timeout + Duration::from_secs(15))
+                    .await;
+            }
+            ServerState::Running => {
+                let _ = self.stop();
+                let _ = self
+                    .wait_until_stopped(self.graceful_stop_timeout + Duration::from_secs(15))
+                    .await;
+            }
+            ServerState::Stopping => {
+                let _ = self
+                    .wait_until_stopped(self.graceful_stop_timeout + Duration::from_secs(15))
+                    .await;
             }
         }
         self.release_sleep_listener().await;
+        let _ = self.shutdown_tx.send(true);
     }
 
     pub async fn send_command(&self, raw_command: &str) -> Result<(), (StatusCode, String)> {
+        self.send_command_with_timeout(raw_command, CONSOLE_WRITE_TIMEOUT)
+            .await
+    }
+
+    pub async fn send_command_with_timeout(
+        &self,
+        raw_command: &str,
+        timeout: Duration,
+    ) -> Result<(), (StatusCode, String)> {
         let cmd =
             validate_console_command(raw_command).map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
 
@@ -755,20 +862,31 @@ impl DaemonController {
         };
 
         let cmd_for_log = cmd.clone();
-        tokio::task::spawn_blocking(move || sender.send_command(&cmd))
-            .await
-            .map_err(|err| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("Failed to execute console command task: {err}"),
-                )
-            })?
-            .map_err(|err| {
-                (
+        let write_task = tokio::task::spawn_blocking(move || sender.send_command(&cmd));
+        match tokio::time::timeout(timeout, write_task).await {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(err))) => {
+                return Err((
                     StatusCode::INTERNAL_SERVER_ERROR,
                     format!("Failed to send console command: {err:#}"),
-                )
-            })?;
+                ));
+            }
+            Ok(Err(err)) => {
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed to execute console command task: {err}"),
+                ));
+            }
+            Err(_) => {
+                return Err((
+                    StatusCode::GATEWAY_TIMEOUT,
+                    format!(
+                        "Timed out after {}s writing command to server console.",
+                        timeout.as_secs()
+                    ),
+                ));
+            }
+        }
 
         self.push_log_line(format!("> {cmd_for_log}"));
         Ok(())
@@ -778,17 +896,55 @@ impl DaemonController {
 fn read_lines_lossy<R: Read>(reader: R, mut on_line: impl FnMut(String)) {
     let mut buf_reader = BufReader::new(reader);
     let mut raw = Vec::new();
-    loop {
-        raw.clear();
-        match buf_reader.read_until(b'\n', &mut raw) {
-            Ok(0) => break,
-            Ok(_) => {
-                while matches!(raw.last(), Some(b'\n' | b'\r')) {
+    let mut truncated = false;
+
+    while let Ok(buf) = buf_reader.fill_buf() {
+        if buf.is_empty() {
+            if !raw.is_empty() || truncated {
+                while matches!(raw.last(), Some(b'\r')) {
                     raw.pop();
                 }
-                on_line(String::from_utf8_lossy(&raw).into_owned());
+                let mut line = String::from_utf8_lossy(&raw).into_owned();
+                if truncated {
+                    line.push_str(TRUNCATED_LINE_MARKER);
+                }
+                on_line(line);
             }
-            Err(_) => break,
+            break;
+        }
+
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            if !truncated {
+                let remaining = MAX_LOG_LINE_BYTES.saturating_sub(raw.len());
+                let to_copy = pos.min(remaining);
+                raw.extend_from_slice(&buf[..to_copy]);
+                if pos > remaining {
+                    truncated = true;
+                }
+            }
+            buf_reader.consume(pos + 1);
+
+            while matches!(raw.last(), Some(b'\r')) {
+                raw.pop();
+            }
+            let mut line = String::from_utf8_lossy(&raw).into_owned();
+            if truncated {
+                line.push_str(TRUNCATED_LINE_MARKER);
+            }
+            on_line(line);
+            raw.clear();
+            truncated = false;
+        } else {
+            if !truncated {
+                let remaining = MAX_LOG_LINE_BYTES.saturating_sub(raw.len());
+                let to_copy = buf.len().min(remaining);
+                raw.extend_from_slice(&buf[..to_copy]);
+                if buf.len() > remaining {
+                    truncated = true;
+                }
+            }
+            let len = buf.len();
+            buf_reader.consume(len);
         }
     }
 }
@@ -841,6 +997,22 @@ async fn handle_index() -> Html<&'static str> {
     Html(INDEX_HTML)
 }
 
+fn is_allowed_host(host: &str, web_port: u16) -> bool {
+    let normalized = host.trim();
+    if normalized.eq_ignore_ascii_case(&format!("127.0.0.1:{web_port}"))
+        || normalized.eq_ignore_ascii_case(&format!("localhost:{web_port}"))
+    {
+        return true;
+    }
+    if web_port == 80
+        && (normalized.eq_ignore_ascii_case("127.0.0.1")
+            || normalized.eq_ignore_ascii_case("localhost"))
+    {
+        return true;
+    }
+    false
+}
+
 fn is_allowed_origin(origin: &str, web_port: u16) -> bool {
     let normalized = origin.trim();
     if normalized.eq_ignore_ascii_case(&format!("http://127.0.0.1:{web_port}"))
@@ -867,6 +1039,22 @@ async fn csrf_protection_middleware(
     req: Request,
     next: Next,
 ) -> Response {
+    let host_ok = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|host| is_allowed_host(host, web_port));
+
+    if !host_ok {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ErrorResponse {
+                error: "Forbidden: missing or invalid Host header.".to_string(),
+            }),
+        )
+            .into_response();
+    }
+
     if matches!(*req.method(), Method::GET | Method::HEAD) {
         if let Some(origin_header) = req.headers().get(header::ORIGIN) {
             let origin_ok = origin_header
@@ -923,13 +1111,17 @@ async fn csrf_protection_middleware(
 
 enum LogStreamState {
     Snapshot {
+        controller: Arc<DaemonController>,
         items: VecDeque<LogEntry>,
         last_seq: Option<u64>,
         rx: broadcast::Receiver<LogEntry>,
+        shutdown_rx: tokio::sync::watch::Receiver<bool>,
     },
     Live {
+        controller: Arc<DaemonController>,
         last_seq: Option<u64>,
         rx: broadcast::Receiver<LogEntry>,
+        shutdown_rx: tokio::sync::watch::Receiver<bool>,
     },
 }
 
@@ -937,52 +1129,110 @@ async fn handle_logs_stream(
     State(controller): State<Arc<DaemonController>>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let (items, rx) = controller.subscribe_logs();
+    let shutdown_rx = controller.subscribe_shutdown();
     let initial_state = LogStreamState::Snapshot {
+        controller,
         items,
         last_seq: None,
         rx,
+        shutdown_rx,
     };
 
     let stream = stream::unfold(initial_state, |mut state| async move {
         loop {
             match state {
                 LogStreamState::Snapshot {
+                    controller,
                     mut items,
-                    last_seq,
-                    rx,
-                } => {
-                    if let Some(entry) = items.pop_front() {
-                        let next_last_seq = Some(entry.seq);
-                        let event = Event::default().id(entry.seq.to_string()).data(entry.line);
-                        return Some((
-                            Ok(event),
-                            LogStreamState::Snapshot {
-                                items,
-                                last_seq: next_last_seq,
-                                rx,
-                            },
-                        ));
-                    }
-                    state = LogStreamState::Live { last_seq, rx };
-                }
-                LogStreamState::Live {
                     mut last_seq,
-                    mut rx,
-                } => match rx.recv().await {
-                    Ok(entry) => {
+                    rx,
+                    shutdown_rx,
+                } => {
+                    if *shutdown_rx.borrow() {
+                        return None;
+                    }
+                    while let Some(entry) = items.pop_front() {
                         if last_seq.is_some_and(|s| entry.seq <= s) {
-                            state = LogStreamState::Live { last_seq, rx };
                             continue;
                         }
                         last_seq = Some(entry.seq);
                         let event = Event::default().id(entry.seq.to_string()).data(entry.line);
-                        return Some((Ok(event), LogStreamState::Live { last_seq, rx }));
+                        return Some((
+                            Ok(event),
+                            LogStreamState::Snapshot {
+                                controller,
+                                items,
+                                last_seq,
+                                rx,
+                                shutdown_rx,
+                            },
+                        ));
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => {
-                        state = LogStreamState::Live { last_seq, rx };
+                    state = LogStreamState::Live {
+                        controller,
+                        last_seq,
+                        rx,
+                        shutdown_rx,
+                    };
+                }
+                LogStreamState::Live {
+                    controller,
+                    mut last_seq,
+                    mut rx,
+                    mut shutdown_rx,
+                } => {
+                    if *shutdown_rx.borrow() {
+                        return None;
                     }
-                    Err(broadcast::error::RecvError::Closed) => return None,
-                },
+                    tokio::select! {
+                        changed = shutdown_rx.changed() => {
+                            if changed.is_err() || *shutdown_rx.borrow() {
+                                return None;
+                            }
+                            state = LogStreamState::Live {
+                                controller,
+                                last_seq,
+                                rx,
+                                shutdown_rx,
+                            };
+                        }
+                        recv = rx.recv() => match recv {
+                            Ok(entry) => {
+                                if last_seq.is_some_and(|s| entry.seq <= s) {
+                                    state = LogStreamState::Live {
+                                        controller,
+                                        last_seq,
+                                        rx,
+                                        shutdown_rx,
+                                    };
+                                    continue;
+                                }
+                                last_seq = Some(entry.seq);
+                                let event = Event::default().id(entry.seq.to_string()).data(entry.line);
+                                return Some((
+                                    Ok(event),
+                                    LogStreamState::Live {
+                                        controller,
+                                        last_seq,
+                                        rx,
+                                        shutdown_rx,
+                                    },
+                                ));
+                            }
+                            Err(broadcast::error::RecvError::Lagged(_)) => {
+                                let (items, new_rx) = controller.subscribe_logs();
+                                state = LogStreamState::Snapshot {
+                                    controller,
+                                    items,
+                                    last_seq,
+                                    rx: new_rx,
+                                    shutdown_rx,
+                                };
+                            }
+                            Err(broadcast::error::RecvError::Closed) => return None,
+                        }
+                    }
+                }
             }
         }
     });
@@ -1134,26 +1384,23 @@ pub async fn run_idle_monitor(
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) {
     loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+
+        if controller.status().status == ServerState::Running {
+            let ping_result = pinger.ping_online_players(ping_addr).await;
+            controller.record_idle_ping(ping_result, tokio::time::Instant::now());
+        }
+
         tokio::select! {
             _ = tokio::time::sleep(poll_interval) => {}
             changed = shutdown_rx.changed() => {
                 if changed.is_err() || *shutdown_rx.borrow() {
                     break;
                 }
-                continue;
             }
         }
-
-        if *shutdown_rx.borrow() {
-            break;
-        }
-
-        if controller.status().status != ServerState::Running {
-            continue;
-        }
-
-        let ping_result = pinger.ping_online_players(ping_addr).await;
-        controller.record_idle_ping(ping_result, tokio::time::Instant::now());
     }
 }
 
@@ -1187,6 +1434,8 @@ pub async fn run_daemon(
         }
     };
 
+    controller.cleanup_leftover_container().await;
+
     if let Err(err) = controller.ensure_sleep_listener().await {
         let _ = fs::remove_file(socket_path);
         return Err(err);
@@ -1207,13 +1456,12 @@ pub async fn run_daemon(
     let unix_app = router(Arc::clone(&controller));
     let web_app = web_router(Arc::clone(&controller), actual_web_port);
 
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let shutdown_rx = controller.subscribe_shutdown();
     let shutdown_controller = Arc::clone(&controller);
     tokio::spawn(async move {
         wait_for_shutdown_signal().await;
         eprintln!("\nReceived shutdown signal, stopping daemon...");
         shutdown_controller.shutdown().await;
-        let _ = shutdown_tx.send(true);
     });
 
     if sleep {
@@ -1228,23 +1476,41 @@ pub async fn run_daemon(
     }
 
     let mut unix_shutdown = shutdown_rx.clone();
+    let mut unix_shutdown_cap = shutdown_rx.clone();
     let unix_server = async move {
-        axum::serve(unix_listener, unix_app)
-            .with_graceful_shutdown(async move {
-                let _ = unix_shutdown.changed().await;
-            })
-            .await
-            .context("Daemon Unix socket HTTP server error")
+        let mut serve = std::pin::pin!(async move {
+            axum::serve(unix_listener, unix_app)
+                .with_graceful_shutdown(async move {
+                    let _ = unix_shutdown.changed().await;
+                })
+                .await
+        });
+        tokio::select! {
+            res = &mut serve => res.context("Daemon Unix socket HTTP server error"),
+            _ = async {
+                let _ = unix_shutdown_cap.changed().await;
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            } => Ok(()),
+        }
     };
 
-    let mut web_shutdown = shutdown_rx;
+    let mut web_shutdown = shutdown_rx.clone();
+    let mut web_shutdown_cap = shutdown_rx;
     let web_server = async move {
-        axum::serve(web_listener, web_app)
-            .with_graceful_shutdown(async move {
-                let _ = web_shutdown.changed().await;
-            })
-            .await
-            .context("Daemon web UI HTTP server error")
+        let mut serve = std::pin::pin!(async move {
+            axum::serve(web_listener, web_app)
+                .with_graceful_shutdown(async move {
+                    let _ = web_shutdown.changed().await;
+                })
+                .await
+        });
+        tokio::select! {
+            res = &mut serve => res.context("Daemon web UI HTTP server error"),
+            _ = async {
+                let _ = web_shutdown_cap.changed().await;
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            } => Ok(()),
+        }
     };
 
     let serve_result = tokio::try_join!(unix_server, web_server);
@@ -1446,6 +1712,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/server/status")
+                    .header(header::HOST, "localhost:8080")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1872,7 +2139,13 @@ mod tests {
         let app = web_router(controller, 8080);
 
         let resp = app
-            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header(header::HOST, "localhost:8080")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
@@ -1918,13 +2191,14 @@ mod tests {
         // Status matches between socket API and web API.
         assert_eq!(get_status(&socket_app).await, get_status(&web_app).await);
 
-        // Start via web route with valid Origin and Content-Type.
+        // Start via web route with valid Host, Origin and Content-Type.
         let start_resp = web_app
             .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
                     .uri("/server/start")
+                    .header(header::HOST, "localhost:8080")
                     .header(header::ORIGIN, "http://localhost:8080")
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from("{}"))
@@ -1949,6 +2223,7 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri("/server/command")
+                    .header(header::HOST, "127.0.0.1:8080")
                     .header(header::ORIGIN, "http://127.0.0.1:8080")
                     .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
                     .body(Body::from(r#"{"command":"say hello"}"#))
@@ -1981,6 +2256,7 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri("/server/command")
+                    .header(header::HOST, "localhost:8080")
                     .header(header::ORIGIN, "http://localhost:8080")
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(r#"{"command":"stop"}"#))
@@ -2011,6 +2287,7 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri("/server/stop")
+                    .header(header::HOST, "localhost:8080")
                     .header(header::ORIGIN, "http://localhost:8080")
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from("{}"))
@@ -2048,6 +2325,7 @@ mod tests {
                     Request::builder()
                         .method("POST")
                         .uri(uri)
+                        .header(header::HOST, "localhost:8080")
                         .header(header::CONTENT_TYPE, "application/json")
                         .body(Body::from("{}"))
                         .unwrap(),
@@ -2069,6 +2347,7 @@ mod tests {
                         Request::builder()
                             .method("POST")
                             .uri(uri)
+                            .header(header::HOST, "localhost:8080")
                             .header(header::ORIGIN, bad_origin)
                             .header(header::CONTENT_TYPE, "application/json")
                             .body(Body::from("{}"))
@@ -2090,6 +2369,7 @@ mod tests {
                     Request::builder()
                         .method("POST")
                         .uri(uri)
+                        .header(header::HOST, "localhost:8080")
                         .header(header::ORIGIN, "http://localhost:8080")
                         .body(Body::from("{}"))
                         .unwrap(),
@@ -2106,6 +2386,7 @@ mod tests {
                         Request::builder()
                             .method("POST")
                             .uri(uri)
+                            .header(header::HOST, "127.0.0.1:8080")
                             .header(header::ORIGIN, "http://127.0.0.1:8080")
                             .header(header::CONTENT_TYPE, bad_ct)
                             .body(Body::from("{}"))
@@ -2165,6 +2446,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/server/logs/stream")
+                    .header(header::HOST, "localhost:8080")
                     .header(header::ORIGIN, "http://localhost:8080")
                     .body(Body::empty())
                     .unwrap(),
@@ -2316,16 +2598,18 @@ mod tests {
         assert!(!tracker.record_ping(Ok(0), t3));
         assert_eq!(tracker.snapshot(t3), (Some(0), Some(120)));
 
-        // Failed ping -> treated as unknown, resets idle timer, never triggers stop.
-        let t4 = t3 + Duration::from_secs(150);
+        // Failed ping -> online_players becomes unknown, but idle countdown is preserved and never triggers stop.
+        let t4 = t3 + Duration::from_secs(60);
         assert!(!tracker.record_ping(Err(anyhow::anyhow!("connection refused")), t4));
-        assert_eq!(tracker.snapshot(t4), (None, None));
+        assert_eq!(tracker.snapshot(t4), (None, Some(60)));
 
-        // New 0-player streak reaches full 120s -> triggers stop.
-        let t5 = t4 + Duration::from_secs(10);
-        assert!(!tracker.record_ping(Ok(0), t5));
-        assert!(!tracker.record_ping(Ok(0), t5 + Duration::from_secs(119)));
-        assert!(tracker.record_ping(Ok(0), t5 + Duration::from_secs(120)));
+        // Even past the timeout, a failed ping itself never triggers stop.
+        let t5 = t3 + Duration::from_secs(150);
+        assert!(!tracker.record_ping(Err(anyhow::anyhow!("connection refused")), t5));
+        assert_eq!(tracker.snapshot(t5), (None, Some(0)));
+
+        // Next 0-player ping continues from the original idle_since and triggers stop.
+        assert!(tracker.record_ping(Ok(0), t5));
     }
 
     #[tokio::test]
@@ -2409,5 +2693,524 @@ mod tests {
 
         let _ = shutdown_tx.send(true);
         let _ = monitor.await;
+    }
+
+    struct LeftoverContainerRunner {
+        ps_output: String,
+        calls: Arc<Mutex<Vec<(String, Vec<String>)>>>,
+    }
+
+    impl CommandRunner for LeftoverContainerRunner {
+        fn output(&self, program: &str, args: &[&str]) -> std::io::Result<CommandOutput> {
+            self.calls.lock().unwrap().push((
+                program.to_string(),
+                args.iter().map(|s| (*s).to_string()).collect(),
+            ));
+            let stdout = if args.first().copied() == Some("ps") {
+                self.ps_output.clone()
+            } else {
+                String::new()
+            };
+            Ok(CommandOutput {
+                success: true,
+                exit_code: Some(0),
+                stdout,
+                stderr: String::new(),
+            })
+        }
+
+        fn run_inherited(&self, _program: &str, _args: &[&str]) -> std::io::Result<CommandStatus> {
+            Ok(CommandStatus {
+                success: true,
+                exit_code: Some(0),
+            })
+        }
+
+        fn spawn_interactive(
+            &self,
+            _program: &str,
+            _args: &[String],
+        ) -> std::io::Result<Box<dyn ServerProcess>> {
+            unreachable!("not called")
+        }
+    }
+
+    #[tokio::test]
+    async fn leftover_container_is_stopped_and_removed_on_boot_using_mock_runner() {
+        let tmp =
+            std::env::temp_dir().join(format!("portunus-leftover-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let expected_name = container_name_for_dir(&tmp).unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let runner = LeftoverContainerRunner {
+            ps_output: format!("{expected_name}\n"),
+            calls: Arc::clone(&calls),
+        };
+        let controller = Arc::new(DaemonController::new(
+            tmp.clone(),
+            Arc::new(PodmanRuntime::new(runner)),
+            Arc::new(MockPreparer {
+                delay: Duration::ZERO,
+            }),
+            Duration::from_secs(5),
+        ));
+
+        controller.cleanup_leftover_container().await;
+
+        let recorded = calls.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 3);
+        assert_eq!(recorded[0].0, "podman");
+        assert_eq!(recorded[0].1[0], "ps");
+        assert_eq!(recorded[1].1, vec!["stop", &expected_name]);
+        assert_eq!(recorded[2].1, vec!["rm", "-f", &expected_name]);
+        assert_eq!(controller.status().status, ServerState::Stopped);
+        assert!(controller
+            .logs
+            .lines()
+            .iter()
+            .any(|l| l.contains("leftover container")));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn stop_during_starting_ends_in_stopped() {
+        let exit_notify = Arc::new(Notify::new());
+        let stopped_flag = Arc::new(AtomicBool::new(false));
+        let podman_stop_called = Arc::new(AtomicBool::new(false));
+        let podman_rm_called = Arc::new(AtomicBool::new(false));
+        let exit_status = Arc::new(Mutex::new(CommandStatus {
+            success: true,
+            exit_code: Some(0),
+        }));
+
+        let runner = MockDaemonRunner {
+            stopped_flag,
+            exit_on_stop: true,
+            exit_notify,
+            exit_status,
+            podman_stop_called,
+            podman_rm_called,
+        };
+        let controller = Arc::new(DaemonController::new(
+            PathBuf::from("/tmp/portunus-stop-starting-test"),
+            Arc::new(PodmanRuntime::new(runner)),
+            Arc::new(MockPreparer {
+                delay: Duration::from_millis(80),
+            }),
+            Duration::from_secs(5),
+        ));
+
+        controller.start(None).unwrap();
+        assert_eq!(controller.status().status, ServerState::Starting);
+
+        let stop_resp = controller.stop().unwrap();
+        assert_eq!(stop_resp.status, ServerState::Stopping);
+
+        assert!(controller.wait_until_stopped(Duration::from_secs(2)).await);
+        let final_status = controller.status();
+        assert_eq!(final_status.status, ServerState::Stopped);
+        assert_eq!(final_status.last_error, None);
+    }
+
+    #[tokio::test]
+    async fn shutdown_during_starting_completes_promptly() {
+        let exit_notify = Arc::new(Notify::new());
+        let runner = RecordingRunner {
+            sent_commands: Arc::new(Mutex::new(Vec::new())),
+            exit_notify,
+        };
+        let controller = Arc::new(DaemonController::new(
+            PathBuf::from("/tmp/portunus-shutdown-starting-test"),
+            Arc::new(PodmanRuntime::new(runner)),
+            Arc::new(MockPreparer {
+                delay: Duration::from_millis(80),
+            }),
+            Duration::from_secs(1),
+        ));
+
+        controller.start(None).unwrap();
+        assert_eq!(controller.status().status, ServerState::Starting);
+
+        tokio::time::timeout(Duration::from_secs(2), controller.shutdown())
+            .await
+            .expect("shutdown hung while starting");
+        assert_eq!(controller.status().status, ServerState::Stopped);
+    }
+
+    struct BlockingStopSender {
+        release: Arc<Notify>,
+        exit_notify: Arc<Notify>,
+    }
+
+    impl ServerStopSender for BlockingStopSender {
+        fn send_stop(&self) -> Result<()> {
+            self.release.notify_waiters();
+            self.exit_notify.notify_waiters();
+            Ok(())
+        }
+
+        fn send_command(&self, _command: &str) -> Result<()> {
+            tokio::runtime::Handle::current().block_on(self.release.notified());
+            Ok(())
+        }
+    }
+
+    struct BlockingProcess {
+        stop_sender: Option<Box<dyn ServerStopSender>>,
+        exit_notify: Arc<Notify>,
+    }
+
+    impl ServerProcess for BlockingProcess {
+        fn take_stop_sender(&mut self) -> Option<Box<dyn ServerStopSender>> {
+            self.stop_sender.take()
+        }
+
+        fn wait(&mut self) -> Result<CommandStatus> {
+            tokio::runtime::Handle::current().block_on(self.exit_notify.notified());
+            Ok(CommandStatus {
+                success: true,
+                exit_code: Some(0),
+            })
+        }
+    }
+
+    struct BlockingRunner {
+        release: Arc<Notify>,
+        exit_notify: Arc<Notify>,
+    }
+
+    impl CommandRunner for BlockingRunner {
+        fn output(&self, _program: &str, _args: &[&str]) -> std::io::Result<CommandOutput> {
+            Ok(CommandOutput {
+                success: true,
+                exit_code: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+
+        fn run_inherited(&self, _program: &str, _args: &[&str]) -> std::io::Result<CommandStatus> {
+            Ok(CommandStatus {
+                success: true,
+                exit_code: Some(0),
+            })
+        }
+
+        fn spawn_interactive(
+            &self,
+            _program: &str,
+            _args: &[String],
+        ) -> std::io::Result<Box<dyn ServerProcess>> {
+            Ok(Box::new(BlockingProcess {
+                stop_sender: Some(Box::new(BlockingStopSender {
+                    release: Arc::clone(&self.release),
+                    exit_notify: Arc::clone(&self.exit_notify),
+                })),
+                exit_notify: Arc::clone(&self.exit_notify),
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn blocked_console_stdin_write_returns_timeout_error() {
+        let release = Arc::new(Notify::new());
+        let exit_notify = Arc::new(Notify::new());
+        let runner = BlockingRunner {
+            release: Arc::clone(&release),
+            exit_notify,
+        };
+        let controller = Arc::new(DaemonController::new(
+            PathBuf::from("/tmp/portunus-blocked-stdin-test"),
+            Arc::new(PodmanRuntime::new(runner)),
+            Arc::new(MockPreparer {
+                delay: Duration::ZERO,
+            }),
+            Duration::from_secs(5),
+        ));
+
+        controller.start(None).unwrap();
+        for _ in 0..40 {
+            if controller.status().status == ServerState::Running {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(controller.status().status, ServerState::Running);
+
+        let (code, msg) = controller
+            .send_command_with_timeout("list", Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert_eq!(code, StatusCode::GATEWAY_TIMEOUT);
+        assert!(msg.contains("Timed out"), "unexpected error: {msg}");
+
+        controller.stop().unwrap();
+        assert!(controller.wait_until_stopped(Duration::from_secs(2)).await);
+    }
+
+    #[tokio::test]
+    async fn web_host_header_rejects_disallowed_or_missing_host_on_get_and_post() {
+        let exit_notify = Arc::new(Notify::new());
+        let runner = RecordingRunner {
+            sent_commands: Arc::new(Mutex::new(Vec::new())),
+            exit_notify,
+        };
+        let controller = Arc::new(DaemonController::new(
+            PathBuf::from("/tmp/portunus-host-header-test"),
+            Arc::new(PodmanRuntime::new(runner)),
+            Arc::new(MockPreparer {
+                delay: Duration::ZERO,
+            }),
+            Duration::from_secs(5),
+        ));
+        let web_app = web_router(Arc::clone(&controller), 8080);
+
+        for uri in ["/", "/server/status", "/server/logs/stream"] {
+            let evil_get = web_app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri(uri)
+                        .header(header::HOST, "evil.example")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                evil_get.status(),
+                StatusCode::FORBIDDEN,
+                "expected 403 for Host: evil.example on GET {uri}"
+            );
+
+            let missing_get = web_app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri(uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(missing_get.status(), StatusCode::FORBIDDEN);
+        }
+
+        for uri in ["/server/start", "/server/stop", "/server/command"] {
+            let evil_post = web_app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header(header::HOST, "evil.example")
+                        .header(header::ORIGIN, "http://localhost:8080")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from("{}"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                evil_post.status(),
+                StatusCode::FORBIDDEN,
+                "expected 403 for Host: evil.example on POST {uri}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn logs_stream_resyncs_from_ring_buffer_when_lagged() {
+        use http_body_util::BodyExt;
+
+        let exit_notify = Arc::new(Notify::new());
+        let runner = RecordingRunner {
+            sent_commands: Arc::new(Mutex::new(Vec::new())),
+            exit_notify,
+        };
+        let controller = Arc::new(DaemonController::new(
+            PathBuf::from("/tmp/portunus-logs-lag-test"),
+            Arc::new(PodmanRuntime::new(runner)),
+            Arc::new(MockPreparer {
+                delay: Duration::ZERO,
+            }),
+            Duration::from_secs(5),
+        ));
+
+        controller.push_log_line("initial line".to_string());
+        let web_app = web_router(Arc::clone(&controller), 8080);
+        let resp = web_app
+            .oneshot(
+                Request::builder()
+                    .uri("/server/logs/stream")
+                    .header(header::HOST, "localhost:8080")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let mut body = resp.into_body();
+        let mut received = String::new();
+        while !received.contains("data: initial line") {
+            let frame = tokio::time::timeout(Duration::from_secs(2), body.frame())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            if let Ok(data) = frame.into_data() {
+                received.push_str(&String::from_utf8_lossy(&data));
+            }
+        }
+
+        // Push more than LOG_BROADCAST_CAPACITY (1024) lines so the broadcast receiver lags.
+        for i in 1..=1200 {
+            controller.push_log_line(format!("burst line {i}"));
+        }
+
+        // The client should resync from the ring buffer (which holds burst lines 201..=1200)
+        // instead of silently dropping all 1200 lines.
+        while !received.contains("data: burst line 1200") {
+            let frame = tokio::time::timeout(Duration::from_secs(2), body.frame())
+                .await
+                .expect("timed out waiting for resynced SSE frames")
+                .expect("stream ended unexpectedly")
+                .expect("frame error");
+            if let Ok(data) = frame.into_data() {
+                received.push_str(&String::from_utf8_lossy(&data));
+            }
+        }
+        assert!(received.contains("data: burst line 201"));
+        assert!(received.contains("data: burst line 1200"));
+    }
+
+    #[test]
+    fn read_lines_lossy_truncates_overlong_lines() {
+        let long_line = "a".repeat(MAX_LOG_LINE_BYTES + 500);
+        let input = format!("{long_line}\nnormal line\n");
+        let mut lines = Vec::new();
+        read_lines_lossy(std::io::Cursor::new(input.as_bytes()), |line| {
+            lines.push(line);
+        });
+
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].ends_with(TRUNCATED_LINE_MARKER));
+        assert_eq!(
+            lines[0].len(),
+            MAX_LOG_LINE_BYTES + TRUNCATED_LINE_MARKER.len()
+        );
+        assert_eq!(lines[1], "normal line");
+    }
+
+    #[tokio::test]
+    async fn logs_stream_closes_promptly_on_daemon_shutdown() {
+        use http_body_util::BodyExt;
+
+        let exit_notify = Arc::new(Notify::new());
+        let runner = RecordingRunner {
+            sent_commands: Arc::new(Mutex::new(Vec::new())),
+            exit_notify,
+        };
+        let controller = Arc::new(DaemonController::new(
+            PathBuf::from("/tmp/portunus-logs-shutdown-test"),
+            Arc::new(PodmanRuntime::new(runner)),
+            Arc::new(MockPreparer {
+                delay: Duration::ZERO,
+            }),
+            Duration::from_secs(5),
+        ));
+
+        controller.push_log_line("hello".to_string());
+        let web_app = web_router(Arc::clone(&controller), 8080);
+        let resp = web_app
+            .oneshot(
+                Request::builder()
+                    .uri("/server/logs/stream")
+                    .header(header::HOST, "localhost:8080")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let mut body = resp.into_body();
+        let mut received = String::new();
+        while !received.contains("data: hello") {
+            let frame = tokio::time::timeout(Duration::from_secs(2), body.frame())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            if let Ok(data) = frame.into_data() {
+                received.push_str(&String::from_utf8_lossy(&data));
+            }
+        }
+
+        tokio::time::timeout(Duration::from_secs(2), controller.shutdown())
+            .await
+            .expect("shutdown hung");
+
+        let next = tokio::time::timeout(Duration::from_secs(2), body.frame())
+            .await
+            .expect("SSE stream did not close on daemon shutdown");
+        assert!(next.is_none());
+    }
+
+    #[tokio::test]
+    async fn idle_monitor_pings_immediately_on_start() {
+        let exit_notify = Arc::new(Notify::new());
+        let runner = RecordingRunner {
+            sent_commands: Arc::new(Mutex::new(Vec::new())),
+            exit_notify,
+        };
+        let controller = Arc::new(DaemonController::new_with_sleep(
+            PathBuf::from("/tmp/portunus-idle-immediate-test"),
+            Arc::new(PodmanRuntime::new(runner)),
+            Arc::new(MockPreparer {
+                delay: Duration::ZERO,
+            }),
+            Duration::from_secs(5),
+            None,
+            Some(Duration::from_secs(600)),
+        ));
+
+        controller.start(None).unwrap();
+        for _ in 0..40 {
+            if controller.status().status == ServerState::Running {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(controller.status().status, ServerState::Running);
+
+        let pinger = Arc::new(MockPinger::new(Ok(0)));
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let monitor = tokio::spawn(run_idle_monitor(
+            Arc::clone(&controller),
+            Arc::clone(&pinger) as Arc<dyn PlayerCountPinger>,
+            "127.0.0.1:25565".parse().unwrap(),
+            Duration::from_secs(60),
+            shutdown_rx,
+        ));
+
+        for _ in 0..40 {
+            if pinger.calls.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(pinger.calls.load(Ordering::SeqCst), 1);
+
+        let _ = shutdown_tx.send(true);
+        let _ = monitor.await;
+        controller.stop().unwrap();
+        assert!(controller.wait_until_stopped(Duration::from_secs(2)).await);
     }
 }
