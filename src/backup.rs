@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
-use chrono::{DateTime, Local, NaiveDateTime, TimeZone};
+use chrono::{DateTime, Local, NaiveDateTime, NaiveTime, TimeZone};
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_BACKUP_KEEP: usize = 7;
@@ -355,6 +355,120 @@ pub fn delete_backup(backup_dir: &Path, id: &str) -> Result<()> {
     fs::remove_file(&path)
         .with_context(|| format!("Failed to delete backup '{}'", path.display()))?;
     Ok(())
+}
+
+pub fn parse_backup_at(raw: &str) -> std::result::Result<NaiveTime, String> {
+    let trimmed = raw.trim();
+    if trimmed.len() != 5 || trimmed.as_bytes().get(2) != Some(&b':') {
+        return Err("Time must be in HH:MM (24-hour) format, e.g. 04:00".to_string());
+    }
+    NaiveTime::parse_from_str(trimmed, "%H:%M")
+        .map_err(|_| "Time must be in HH:MM (24-hour) format, e.g. 04:00".to_string())
+}
+
+fn local_datetime_for_date_and_time(
+    date: chrono::NaiveDate,
+    time: NaiveTime,
+) -> Option<DateTime<Local>> {
+    let naive = date.and_time(time);
+    Local
+        .from_local_datetime(&naive)
+        .earliest()
+        .or_else(|| Local.from_local_datetime(&naive).latest())
+}
+
+pub fn next_scheduled_run(backup_at: NaiveTime, now: DateTime<Local>) -> DateTime<Local> {
+    let today = now.date_naive();
+    if let Some(today_slot) = local_datetime_for_date_and_time(today, backup_at) {
+        if now < today_slot {
+            return today_slot;
+        }
+    }
+    let tomorrow = today.succ_opt().unwrap_or(today);
+    local_datetime_for_date_and_time(tomorrow, backup_at)
+        .unwrap_or_else(|| now + chrono::Duration::hours(24))
+}
+
+pub fn is_catchup_due(
+    backup_dir: &Path,
+    backup_at: NaiveTime,
+    now: DateTime<Local>,
+) -> Result<bool> {
+    let Some(today_slot) = local_datetime_for_date_and_time(now.date_naive(), backup_at) else {
+        return Ok(false);
+    };
+    if now < today_slot {
+        return Ok(false);
+    }
+    let backups = list_backups(backup_dir)?;
+    let Some(newest) = backups.first() else {
+        return Ok(true);
+    };
+    Ok(newest.created_at_unix < today_slot.timestamp())
+}
+
+fn dir_has_newer_mtime(current_dir: &Path, since: SystemTime, is_root: bool) -> Result<bool> {
+    if let Ok(meta) = fs::metadata(current_dir) {
+        if let Ok(mtime) = meta.modified() {
+            if mtime > since {
+                return Ok(true);
+            }
+        }
+    }
+
+    for entry in fs::read_dir(current_dir)
+        .with_context(|| format!("Failed to read directory '{}'", current_dir.display()))?
+    {
+        let entry = entry?;
+        if is_root {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if EXCLUDED_TOP_LEVEL_DIRS
+                .iter()
+                .any(|excluded| *excluded == name_str)
+            {
+                continue;
+            }
+        }
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)
+            .with_context(|| format!("Failed to stat '{}'", path.display()))?;
+        if let Ok(mtime) = meta.modified() {
+            if mtime > since {
+                return Ok(true);
+            }
+        }
+        if meta.file_type().is_dir() && dir_has_newer_mtime(&path, since, false)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub fn has_changes_since_last_backup(server_dir: &Path, backup_dir: &Path) -> Result<bool> {
+    if !server_dir.is_dir() {
+        return Ok(false);
+    }
+    let backups = list_backups(backup_dir)?;
+    let Some(newest) = backups.first() else {
+        return Ok(true);
+    };
+    let last_backup_path = backup_dir.join(&newest.id);
+    let last_mtime = fs::metadata(&last_backup_path)
+        .with_context(|| {
+            format!(
+                "Failed to stat last backup '{}'",
+                last_backup_path.display()
+            )
+        })?
+        .modified()
+        .with_context(|| {
+            format!(
+                "Failed to read mtime of last backup '{}'",
+                last_backup_path.display()
+            )
+        })?;
+    dir_has_newer_mtime(server_dir, last_mtime, true)
 }
 
 #[cfg(test)]

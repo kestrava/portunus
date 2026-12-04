@@ -23,7 +23,10 @@ use serde::{Deserialize, Serialize};
 use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::{broadcast, Notify};
 
-use crate::backup::{create_archive, default_backup_dir, prune_backups, BackupConfig, BackupInfo};
+use crate::backup::{
+    create_archive, default_backup_dir, has_changes_since_last_backup, is_catchup_due,
+    next_scheduled_run, prune_backups, BackupConfig, BackupInfo,
+};
 use crate::container::{
     container_name_for_dir, ContainerRuntime, PodmanRuntime, ServerStopSender, SystemCommandRunner,
     MINECRAFT_PORT,
@@ -1717,6 +1720,134 @@ pub async fn run_idle_monitor(
 
         tokio::select! {
             _ = tokio::time::sleep(poll_interval) => {}
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+impl DaemonController {
+    pub async fn run_scheduled_backup_if_needed(self: &Arc<Self>, reason: &str) -> bool {
+        if !self.dir.is_dir() {
+            return false;
+        }
+
+        let server_dir = self.dir.clone();
+        let backup_dir = self.backup_config.backup_dir.clone();
+        let changed = match tokio::task::spawn_blocking(move || {
+            has_changes_since_last_backup(&server_dir, &backup_dir)
+        })
+        .await
+        {
+            Ok(Ok(changed)) => changed,
+            Ok(Err(err)) => {
+                let msg = format!("Scheduled {reason} backup check failed: {err:#}");
+                eprintln!("{msg}");
+                self.push_log_line(msg);
+                let mut guard = self.inner.lock().expect("daemon state lock poisoned");
+                guard.last_error = Some(format!("Scheduled {reason} backup check failed: {err:#}"));
+                return false;
+            }
+            Err(err) => {
+                let msg = format!("Scheduled {reason} backup check panicked: {err}");
+                eprintln!("{msg}");
+                self.push_log_line(msg);
+                return false;
+            }
+        };
+
+        if !changed {
+            let msg = format!("Skipping {reason} backup: no changes since last backup.");
+            println!("{msg}");
+            self.push_log_line(msg);
+            return false;
+        }
+
+        {
+            let mut guard = self.inner.lock().expect("daemon state lock poisoned");
+            if guard.backing_up
+                || guard.restoring
+                || matches!(guard.state, ServerState::Starting | ServerState::Stopping)
+            {
+                let msg =
+                    format!("Skipping {reason} backup: server or another backup/restore is busy.");
+                println!("{msg}");
+                drop(guard);
+                self.push_log_line(msg);
+                return false;
+            }
+            guard.backing_up = true;
+            guard.last_error = None;
+        }
+        self.backup_notify.notify_waiters();
+
+        let msg = format!("Starting {reason} backup...");
+        println!("{msg}");
+        self.push_log_line(msg);
+        let _ = self.run_backup_task(true).await;
+        true
+    }
+}
+
+pub async fn run_backup_scheduler(
+    controller: Arc<DaemonController>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) {
+    let Some(backup_at) = controller.backup_config().backup_at else {
+        return;
+    };
+
+    let backup_dir = controller.backup_config().backup_dir.clone();
+    let now = chrono::Local::now();
+    match is_catchup_due(&backup_dir, backup_at, now) {
+        Ok(true) => {
+            controller.run_scheduled_backup_if_needed("catch-up").await;
+        }
+        Ok(false) => {}
+        Err(err) => {
+            eprintln!("Failed to check catch-up backup status: {err:#}");
+        }
+    }
+
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        let now = chrono::Local::now();
+        let next_run = next_scheduled_run(backup_at, now);
+
+        loop {
+            if *shutdown_rx.borrow() {
+                return;
+            }
+            let now = chrono::Local::now();
+            if now >= next_run {
+                break;
+            }
+            let remaining = (next_run - now)
+                .to_std()
+                .unwrap_or_else(|_| Duration::from_secs(1));
+            let sleep_for = remaining.min(Duration::from_secs(60));
+            tokio::select! {
+                _ = tokio::time::sleep(sleep_for) => {}
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        return;
+                    }
+                }
+            }
+        }
+
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        controller.run_scheduled_backup_if_needed("nightly").await;
+        // Ensure we advance past the scheduled minute before computing next_run.
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(2)) => {}
             changed = shutdown_rx.changed() => {
                 if changed.is_err() || *shutdown_rx.borrow() {
                     break;
@@ -3782,6 +3913,111 @@ mod tests {
 
         let cmds = sent_commands.lock().unwrap().clone();
         assert_eq!(cmds, vec!["save-off\n", "save-all flush\n", "save-on\n"]);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn nightly_skips_when_unchanged_while_manual_still_runs() {
+        let tmp =
+            std::env::temp_dir().join(format!("portunus-nightly-skip-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let server_dir = tmp.join("server");
+        let backup_dir = tmp.join("backups");
+        fs::create_dir_all(server_dir.join("logs")).unwrap();
+        fs::create_dir_all(server_dir.join("cache")).unwrap();
+        fs::write(server_dir.join("world.dat"), b"initial").unwrap();
+
+        let exit_notify = Arc::new(Notify::new());
+        let runner = RecordingRunner {
+            sent_commands: Arc::new(Mutex::new(Vec::new())),
+            exit_notify,
+        };
+        let controller = Arc::new(DaemonController::new_with_config(
+            server_dir.clone(),
+            Arc::new(PodmanRuntime::new(runner)),
+            Arc::new(MockPreparer {
+                delay: Duration::ZERO,
+            }),
+            Duration::from_secs(5),
+            None,
+            None,
+            BackupConfig {
+                backup_dir: backup_dir.clone(),
+                ..BackupConfig::default()
+            },
+            Duration::from_secs(2),
+        ));
+
+        // 1. First scheduled run creates initial backup.
+        assert!(controller.run_scheduled_backup_if_needed("nightly").await);
+        assert_eq!(crate::backup::list_backups(&backup_dir).unwrap().len(), 1);
+
+        // 2. Touching excluded logs/ and cache/ does NOT trigger scheduled backup.
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(server_dir.join("logs/latest.log"), "new log").unwrap();
+        fs::write(server_dir.join("cache/data.bin"), "new cache").unwrap();
+        assert!(!controller.run_scheduled_backup_if_needed("nightly").await);
+        assert_eq!(crate::backup::list_backups(&backup_dir).unwrap().len(), 1);
+
+        // 3. Manual backup ("Back up now") always runs even when unchanged.
+        controller.trigger_backup().unwrap();
+        controller.wait_for_backup_or_restore_idle().await;
+        assert_eq!(crate::backup::list_backups(&backup_dir).unwrap().len(), 2);
+
+        // 4. Changing a non-excluded file causes next scheduled run to execute.
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(server_dir.join("world.dat"), b"updated").unwrap();
+        assert!(controller.run_scheduled_backup_if_needed("nightly").await);
+        assert_eq!(crate::backup::list_backups(&backup_dir).unwrap().len(), 3);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn catchup_runs_on_scheduler_start_when_todays_slot_passed() {
+        let tmp = std::env::temp_dir().join(format!("portunus-catchup-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let server_dir = tmp.join("server");
+        let backup_dir = tmp.join("backups");
+        fs::create_dir_all(&server_dir).unwrap();
+        fs::write(server_dir.join("world.dat"), b"world-data").unwrap();
+
+        let exit_notify = Arc::new(Notify::new());
+        let runner = RecordingRunner {
+            sent_commands: Arc::new(Mutex::new(Vec::new())),
+            exit_notify,
+        };
+        // Schedule at 00:00 so today's slot has always passed.
+        let controller = Arc::new(DaemonController::new_with_config(
+            server_dir,
+            Arc::new(PodmanRuntime::new(runner)),
+            Arc::new(MockPreparer {
+                delay: Duration::ZERO,
+            }),
+            Duration::from_secs(5),
+            None,
+            None,
+            BackupConfig {
+                backup_dir: backup_dir.clone(),
+                backup_at: Some(chrono::NaiveTime::from_hms_opt(0, 0, 0).unwrap()),
+                keep: 7,
+            },
+            Duration::from_secs(2),
+        ));
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let sched = tokio::spawn(run_backup_scheduler(Arc::clone(&controller), shutdown_rx));
+
+        for _ in 0..50 {
+            if !crate::backup::list_backups(&backup_dir).unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(crate::backup::list_backups(&backup_dir).unwrap().len(), 1);
+
+        let _ = shutdown_tx.send(true);
+        let _ = sched.await;
         let _ = fs::remove_dir_all(&tmp);
     }
 }
