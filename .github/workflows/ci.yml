@@ -24,3 +24,148 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy -- -D warnings
       - run: cargo test
+
+  shellcheck:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ShellCheck
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
+      - name: Lint install.sh
+        run: shellcheck install.sh
+
+  installer-test:
+    runs-on: ubuntu-22.04
+    container:
+      image: debian:12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install test dependencies
+        run: apt-get update -qq && apt-get install -y -qq python3 curl tar ca-certificates iproute2
+      - name: Run installer preflight and checksum verification tests
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import http.server
+          import os
+          import socket
+          import subprocess
+          import tarfile
+          import tempfile
+          import threading
+
+          installer = os.path.abspath("install.sh")
+
+          # 1. Running as root (default in container) must fail clearly
+          r = subprocess.run(["sh", installer], text=True, capture_output=True)
+          assert r.returncode != 0 and "root" in r.stderr.lower(), (r.returncode, r.stderr)
+
+          # Create an unprivileged user to test non-root preflight & download verification
+          subprocess.run(["useradd", "-m", "tester"], check=True)
+
+          def run_as_tester(args, env=None, input_text=None):
+              merged = os.environ.copy()
+              merged["HOME"] = "/home/tester"
+              merged["USER"] = "tester"
+              if env:
+                  merged.update(env)
+              return subprocess.run(
+                  ["su", "-s", "/bin/sh", "tester", "-c", "sh " + installer + " " + " ".join(args)],
+                  env=merged,
+                  input=input_text,
+                  text=True,
+                  capture_output=True,
+              )
+
+          with tempfile.TemporaryDirectory() as tmp:
+              os.chmod(tmp, 0o755)
+              os_rel = os.path.join(tmp, "os-release")
+              with open(os_rel, "w") as f:
+                  f.write('ID=debian\nVERSION_ID="12"\n')
+              cg_file = os.path.join(tmp, "cgroup.controllers")
+              with open(cg_file, "w") as f:
+                  f.write("cpu memory\n")
+              sd_dir = os.path.join(tmp, "systemd")
+              os.makedirs(sd_dir)
+
+              base_env = {
+                  "PORTUNUS_OS_RELEASE": os_rel,
+                  "PORTUNUS_CGROUP_CONTROLLERS": cg_file,
+                  "PORTUNUS_SYSTEMD_RUN_DIR": sd_dir,
+                  "PORTUNUS_SKIP_SUDO_CHECK": "1",
+                  "PORTUNUS_PREFLIGHT_ONLY": "1",
+              }
+
+              # 2. Valid preflight
+              r = run_as_tester([], env=base_env)
+              assert r.returncode == 0, f"Preflight failed: {r.stderr}"
+
+              # 3. Unsupported OS
+              bad_os = os.path.join(tmp, "os-release-fedora")
+              with open(bad_os, "w") as f:
+                  f.write("ID=fedora\n")
+              r = run_as_tester([], env={**base_env, "PORTUNUS_OS_RELEASE": bad_os})
+              assert r.returncode != 0 and "Unsupported OS" in r.stderr, (r.returncode, r.stderr)
+
+              # 4. Missing cgroup v2
+              r = run_as_tester([], env={**base_env, "PORTUNUS_CGROUP_CONTROLLERS": os.path.join(tmp, "missing")})
+              assert r.returncode != 0 and "cgroup v2" in r.stderr, (r.returncode, r.stderr)
+
+              # 5. Foreign process on port 8080
+              srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+              srv.bind(("127.0.0.1", 8080))
+              srv.listen(1)
+              try:
+                  r = run_as_tester([], env=base_env)
+                  assert r.returncode != 0 and "8080" in r.stderr, (r.returncode, r.stderr)
+              finally:
+                  srv.close()
+
+              # 6. Download & SHA-256 verification (valid + tampered)
+              dist_dir = os.path.join(tmp, "dist")
+              os.makedirs(dist_dir)
+              dummy_bin = os.path.join(tmp, "portunus")
+              with open(dummy_bin, "w") as f:
+                  f.write("#!/bin/sh\necho ok\n")
+              os.chmod(dummy_bin, 0o755)
+              arch = os.uname().machine
+              target = "aarch64-unknown-linux-gnu" if arch in ("aarch64", "arm64") else "x86_64-unknown-linux-gnu"
+              archive = f"portunus-{target}.tar.gz"
+              tar_path = os.path.join(dist_dir, archive)
+              with tarfile.open(tar_path, "w:gz") as tf:
+                  tf.add(dummy_bin, arcname="portunus")
+              with open(tar_path, "rb") as f:
+                  digest = hashlib.sha256(f.read()).hexdigest()
+              sums_path = os.path.join(dist_dir, "SHA256SUMS")
+              with open(sums_path, "w") as f:
+                  f.write(f"{digest}  {archive}\n")
+
+              class Handler(http.server.SimpleHTTPRequestHandler):
+                  def __init__(self, *args, **kwargs):
+                      super().__init__(*args, directory=dist_dir, **kwargs)
+                  def log_message(self, format, *args):
+                      pass
+
+              httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+              port = httpd.server_address[1]
+              threading.Thread(target=httpd.serve_forever, daemon=True).start()
+              try:
+                  dl_env = {
+                      **base_env,
+                      "PORTUNUS_PREFLIGHT_ONLY": "0",
+                      "PORTUNUS_DOWNLOAD_ONLY": "1",
+                      "PORTUNUS_DOWNLOAD_BASE": f"http://127.0.0.1:{port}",
+                  }
+                  r = run_as_tester([], env=dl_env)
+                  assert r.returncode == 0, f"Download verify failed: {r.stderr}"
+
+                  with open(sums_path, "w") as f:
+                      f.write("0" * 64 + f"  {archive}\n")
+                  r = run_as_tester([], env=dl_env)
+                  assert r.returncode != 0 and "mismatch" in r.stderr, (r.returncode, r.stderr)
+              finally:
+                  httpd.shutdown()
+                  httpd.server_close()
+
+          print("CI installer tests passed")
+          PY
