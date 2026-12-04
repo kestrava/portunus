@@ -1,6 +1,6 @@
 [package]
 name = "portunus"
-version = "0.0.1"
+version = "0.1.0"
 edition = "2021"
 description = "Self-hosted Minecraft server manager for downloading, starting, and stopping PaperMC servers."
 rust-version = "1.88"

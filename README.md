@@ -4,6 +4,54 @@
 
 Currently in early development, **Portunus** can run a background daemon that downloads, starts, checks status, and gracefully stops PaperMC Minecraft servers.
 
+## Install
+
+Supported platforms: **Debian 12**, **Ubuntu 22.04**, and **Ubuntu 24.04** (`x86_64` and `aarch64`) with systemd, cgroup v2, and a normal user with `sudo` access.
+
+Run as your normal user (do not run as `root`):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/kestrava/portunus/main/install.sh | sh
+```
+
+The installer:
+1. Installs `podman`, `uidmap`, `dbus-user-session`, and rootless networking (`slirp4netns` / `passt`).
+2. Configures `/etc/subuid` and `/etc/subgid` and enables systemd linger (`loginctl enable-linger`).
+3. Downloads the latest release binary, verifies its SHA-256 checksum, and installs it to `~/.local/bin/portunus`.
+4. Installs and starts the `portunus` systemd user service (`~/portunus/server` for data, `~/portunus/backups` for backups).
+
+### Opening the Web UI
+
+Portunus binds its web UI to `127.0.0.1:8080` only. From your laptop, open an SSH tunnel:
+
+```sh
+ssh -L 8080:127.0.0.1:8080 USER@HOST
+```
+
+Then open <http://127.0.0.1:8080> in your browser. Players connect directly to Minecraft on port `25565`.
+
+### Upgrading
+
+Re-run the installer command to upgrade the binary and restart the service without touching `~/portunus/server` or `~/portunus/backups`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/kestrava/portunus/main/install.sh | sh
+```
+
+### Uninstalling
+
+Remove the systemd user service and binary while keeping world data and backups:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/kestrava/portunus/main/install.sh | sh -s -- --uninstall
+```
+
+To also delete `~/portunus/server` and `~/portunus/backups` (prompts for confirmation):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/kestrava/portunus/main/install.sh | sh -s -- --uninstall --delete-data
+```
+
 ## Usage
 
 Requires rootless [Podman](https://podman.io/docs/installation) (no Java installation is needed on the host).
