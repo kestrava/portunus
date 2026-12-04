@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::{broadcast, Notify};
 
+use crate::backup::{create_archive, default_backup_dir, prune_backups, BackupConfig, BackupInfo};
 use crate::container::{
     container_name_for_dir, ContainerRuntime, PodmanRuntime, ServerStopSender, SystemCommandRunner,
     MINECRAFT_PORT,
@@ -39,6 +40,7 @@ pub const MAX_LOG_LINE_BYTES: usize = 8 * 1024;
 const TRUNCATED_LINE_MARKER: &str = " ... [truncated]";
 pub const CONSOLE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const IDLE_POLL_INTERVAL: Duration = Duration::from_secs(30);
+pub const SAVE_FLUSH_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -65,6 +67,10 @@ pub struct StatusResponse {
     pub status: ServerState,
     #[serde(default)]
     pub sleeping: bool,
+    #[serde(default)]
+    pub backing_up: bool,
+    #[serde(default)]
+    pub restoring: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub online_players: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -203,6 +209,9 @@ impl IdleTracker {
 struct DaemonInner {
     state: ServerState,
     sleeping: bool,
+    backing_up: bool,
+    restoring: bool,
+    save_off_active: bool,
     idle_tracker: Option<IdleTracker>,
     last_error: Option<String>,
     stop_sender: Option<Arc<dyn ServerStopSender>>,
@@ -216,10 +225,13 @@ pub struct DaemonController {
     graceful_stop_timeout: Duration,
     sleep_addr: Option<SocketAddr>,
     sleep_listener: tokio::sync::Mutex<Option<ActiveSleepListener>>,
+    backup_config: BackupConfig,
+    save_flush_timeout: Duration,
     shutting_down: AtomicBool,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
     inner: Mutex<DaemonInner>,
     state_notify: Arc<Notify>,
+    backup_notify: Arc<Notify>,
     logs: Arc<LogBuffer>,
 }
 
@@ -242,6 +254,33 @@ impl DaemonController {
         sleep_addr: Option<SocketAddr>,
         idle_timeout: Option<Duration>,
     ) -> Self {
+        let backup_config = BackupConfig {
+            backup_dir: default_backup_dir(&dir),
+            ..BackupConfig::default()
+        };
+        Self::new_with_config(
+            dir,
+            runtime,
+            preparer,
+            graceful_stop_timeout,
+            sleep_addr,
+            idle_timeout,
+            backup_config,
+            SAVE_FLUSH_TIMEOUT,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_config(
+        dir: PathBuf,
+        runtime: Arc<dyn ContainerRuntime>,
+        preparer: Arc<dyn ServerPreparer>,
+        graceful_stop_timeout: Duration,
+        sleep_addr: Option<SocketAddr>,
+        idle_timeout: Option<Duration>,
+        backup_config: BackupConfig,
+        save_flush_timeout: Duration,
+    ) -> Self {
         let (shutdown_tx, _) = tokio::sync::watch::channel(false);
         Self {
             dir,
@@ -250,19 +289,29 @@ impl DaemonController {
             graceful_stop_timeout,
             sleep_addr,
             sleep_listener: tokio::sync::Mutex::new(None),
+            backup_config,
+            save_flush_timeout,
             shutting_down: AtomicBool::new(false),
             shutdown_tx,
             inner: Mutex::new(DaemonInner {
                 state: ServerState::Stopped,
                 sleeping: false,
+                backing_up: false,
+                restoring: false,
+                save_off_active: false,
                 idle_tracker: idle_timeout.map(IdleTracker::new),
                 last_error: None,
                 stop_sender: None,
                 active_container_name: None,
             }),
             state_notify: Arc::new(Notify::new()),
+            backup_notify: Arc::new(Notify::new()),
             logs: Arc::new(LogBuffer::new(LOG_BUFFER_CAPACITY)),
         }
+    }
+
+    pub fn backup_config(&self) -> &BackupConfig {
+        &self.backup_config
     }
 
     pub fn subscribe_shutdown(&self) -> tokio::sync::watch::Receiver<bool> {
@@ -371,6 +420,8 @@ impl DaemonController {
         StatusResponse {
             status: guard.state,
             sleeping: guard.sleeping,
+            backing_up: guard.backing_up,
+            restoring: guard.restoring,
             online_players,
             idle_seconds_remaining,
             last_error: guard.last_error.clone(),
@@ -384,6 +435,9 @@ impl DaemonController {
     ) -> bool {
         let auto_stop_timeout = {
             let mut guard = self.inner.lock().expect("daemon state lock poisoned");
+            if guard.backing_up || guard.restoring {
+                return false;
+            }
             if guard.state != ServerState::Running {
                 if let Some(tracker) = &mut guard.idle_tracker {
                     tracker.reset();
@@ -418,8 +472,20 @@ impl DaemonController {
         self: &Arc<Self>,
         mc_version: Option<String>,
     ) -> Result<StatusResponse, (StatusCode, String)> {
-        let sleeping = {
+        let (sleeping, backing_up, restoring) = {
             let mut guard = self.inner.lock().expect("daemon state lock poisoned");
+            if guard.restoring {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "A backup restore is currently in progress; please wait.".to_string(),
+                ));
+            }
+            if guard.backing_up {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "A backup is currently in progress; please wait.".to_string(),
+                ));
+            }
             match guard.state {
                 ServerState::Stopped => {
                     guard.state = ServerState::Starting;
@@ -447,7 +513,7 @@ impl DaemonController {
                     ));
                 }
             }
-            guard.sleeping
+            (guard.sleeping, guard.backing_up, guard.restoring)
         };
         self.state_notify.notify_waiters();
 
@@ -459,6 +525,8 @@ impl DaemonController {
         Ok(StatusResponse {
             status: ServerState::Starting,
             sleeping,
+            backing_up,
+            restoring,
             online_players: None,
             idle_seconds_remaining: None,
             last_error: None,
@@ -683,7 +751,7 @@ impl DaemonController {
     }
 
     pub fn stop(self: &Arc<Self>) -> Result<StatusResponse, (StatusCode, String)> {
-        let (spawn_stop_task, stop_sender, container_name, sleeping) = {
+        let (spawn_stop_task, stop_sender, container_name, sleeping, backing_up, restoring) = {
             let mut guard = self.inner.lock().expect("daemon state lock poisoned");
             match guard.state {
                 ServerState::Stopped => {
@@ -697,12 +765,21 @@ impl DaemonController {
                     if let Some(tracker) = &mut guard.idle_tracker {
                         tracker.reset();
                     }
-                    (false, None, None, guard.sleeping)
+                    (
+                        false,
+                        None,
+                        None,
+                        guard.sleeping,
+                        guard.backing_up,
+                        guard.restoring,
+                    )
                 }
                 ServerState::Stopping => {
                     return Ok(StatusResponse {
                         status: ServerState::Stopping,
                         sleeping: guard.sleeping,
+                        backing_up: guard.backing_up,
+                        restoring: guard.restoring,
                         online_players: None,
                         idle_seconds_remaining: None,
                         last_error: guard.last_error.clone(),
@@ -718,6 +795,8 @@ impl DaemonController {
                         guard.stop_sender.clone(),
                         guard.active_container_name.clone(),
                         guard.sleeping,
+                        guard.backing_up,
+                        guard.restoring,
                     )
                 }
             }
@@ -734,10 +813,38 @@ impl DaemonController {
         Ok(StatusResponse {
             status: ServerState::Stopping,
             sleeping,
+            backing_up,
+            restoring,
             online_players: None,
             idle_seconds_remaining: None,
             last_error: None,
         })
+    }
+
+    async fn wait_for_save_on(&self) {
+        loop {
+            let notified = self.backup_notify.notified();
+            {
+                let guard = self.inner.lock().expect("daemon state lock poisoned");
+                if !guard.save_off_active {
+                    return;
+                }
+            }
+            notified.await;
+        }
+    }
+
+    async fn wait_for_backup_or_restore_idle(&self) {
+        loop {
+            let notified = self.backup_notify.notified();
+            {
+                let guard = self.inner.lock().expect("daemon state lock poisoned");
+                if !guard.backing_up && !guard.restoring {
+                    return;
+                }
+            }
+            notified.await;
+        }
     }
 
     async fn run_stop_task(
@@ -745,6 +852,9 @@ impl DaemonController {
         stop_sender: Option<Arc<dyn ServerStopSender>>,
         container_name: Option<String>,
     ) {
+        // Wait for any in-flight backup to re-enable saving (`save-on`) before stopping.
+        self.wait_for_save_on().await;
+
         println!("Stopping Paper server gracefully...");
         if let Some(sender) = stop_sender {
             let _ = tokio::task::spawn_blocking(move || sender.send_stop()).await;
@@ -826,6 +936,7 @@ impl DaemonController {
                     .await;
             }
         }
+        self.wait_for_backup_or_restore_idle().await;
         self.release_sleep_listener().await;
         let _ = self.shutdown_tx.send(true);
     }
@@ -840,12 +951,24 @@ impl DaemonController {
         raw_command: &str,
         timeout: Duration,
     ) -> Result<(), (StatusCode, String)> {
+        self.send_console_command_internal(raw_command, false, timeout)
+            .await
+    }
+
+    async fn send_console_command_internal(
+        &self,
+        raw_command: &str,
+        allow_stopping: bool,
+        timeout: Duration,
+    ) -> Result<(), (StatusCode, String)> {
         let cmd =
             validate_console_command(raw_command).map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
 
         let sender = {
             let guard = self.inner.lock().expect("daemon state lock poisoned");
-            if guard.state != ServerState::Running {
+            let state_ok = guard.state == ServerState::Running
+                || (allow_stopping && guard.state == ServerState::Stopping);
+            if !state_ok {
                 return Err((
                     StatusCode::CONFLICT,
                     format!("Server is not running (current status: {}).", guard.state),
@@ -890,6 +1013,205 @@ impl DaemonController {
 
         self.push_log_line(format!("> {cmd_for_log}"));
         Ok(())
+    }
+
+    pub fn trigger_backup(self: &Arc<Self>) -> Result<StatusResponse, (StatusCode, String)> {
+        let status = {
+            let mut guard = self.inner.lock().expect("daemon state lock poisoned");
+            if guard.backing_up {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "A backup is already in progress.".to_string(),
+                ));
+            }
+            if guard.restoring {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "A backup restore is currently in progress.".to_string(),
+                ));
+            }
+            if matches!(guard.state, ServerState::Starting | ServerState::Stopping) {
+                return Err((
+                    StatusCode::CONFLICT,
+                    format!("Cannot start backup while server is {}.", guard.state),
+                ));
+            }
+            guard.backing_up = true;
+            guard.last_error = None;
+            StatusResponse {
+                status: guard.state,
+                sleeping: guard.sleeping,
+                backing_up: true,
+                restoring: false,
+                online_players: None,
+                idle_seconds_remaining: None,
+                last_error: None,
+            }
+        };
+        self.backup_notify.notify_waiters();
+
+        let controller = Arc::clone(self);
+        tokio::spawn(async move {
+            let _ = controller.run_backup_task(true).await;
+        });
+
+        Ok(status)
+    }
+
+    async fn run_backup_task(self: &Arc<Self>, prune: bool) -> Result<BackupInfo> {
+        let is_running = {
+            let guard = self.inner.lock().expect("daemon state lock poisoned");
+            guard.state == ServerState::Running
+        };
+
+        let result = self.perform_backup(is_running, prune).await;
+
+        {
+            let mut guard = self.inner.lock().expect("daemon state lock poisoned");
+            guard.backing_up = false;
+            guard.save_off_active = false;
+            if let Err(ref err) = result {
+                let msg = format!("Backup failed: {err:#}");
+                eprintln!("{msg}");
+                guard.last_error = Some(msg.clone());
+                drop(guard);
+                self.push_log_line(msg);
+            } else if let Ok(ref info) = result {
+                let msg = format!("Backup created: {} ({} bytes)", info.id, info.size_bytes);
+                println!("{msg}");
+                drop(guard);
+                self.push_log_line(msg);
+            }
+        }
+        self.backup_notify.notify_waiters();
+        result
+    }
+
+    async fn wait_for_saved_the_game(
+        &self,
+        mut baseline_seq: u64,
+        mut rx: broadcast::Receiver<LogEntry>,
+    ) -> Result<()> {
+        let deadline = tokio::time::Instant::now() + self.save_flush_timeout;
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                bail!(
+                    "Timed out after {}s waiting for 'Saved the game' after save-all flush.",
+                    self.save_flush_timeout.as_secs()
+                );
+            }
+            let state_notified = self.state_notify.notified();
+            tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => {
+                    bail!(
+                        "Timed out after {}s waiting for 'Saved the game' after save-all flush.",
+                        self.save_flush_timeout.as_secs()
+                    );
+                }
+                _ = state_notified => {
+                    let guard = self.inner.lock().expect("daemon state lock poisoned");
+                    if guard.state == ServerState::Stopped {
+                        bail!("Server stopped while waiting for 'Saved the game'.");
+                    }
+                }
+                recv = rx.recv() => {
+                    match recv {
+                        Ok(entry) => {
+                            if entry.seq > baseline_seq {
+                                baseline_seq = entry.seq;
+                                if entry.line.contains("Saved the game") {
+                                    return Ok(());
+                                }
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            let (snapshot, new_rx) = self.subscribe_logs();
+                            rx = new_rx;
+                            for entry in snapshot {
+                                if entry.seq > baseline_seq {
+                                    baseline_seq = entry.seq;
+                                    if entry.line.contains("Saved the game") {
+                                        return Ok(());
+                                    }
+                                }
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Closed) => {
+                            bail!("Log stream closed while waiting for 'Saved the game'.");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn send_save_on_cleanup(&self) -> Result<()> {
+        let res = self
+            .send_console_command_internal("save-on", true, CONSOLE_WRITE_TIMEOUT)
+            .await;
+        {
+            let mut guard = self.inner.lock().expect("daemon state lock poisoned");
+            guard.save_off_active = false;
+        }
+        self.backup_notify.notify_waiters();
+        res.map_err(|(_, msg)| anyhow::anyhow!(msg))
+    }
+
+    async fn perform_backup(&self, is_running: bool, prune: bool) -> Result<BackupInfo> {
+        let info = if is_running {
+            {
+                let mut guard = self.inner.lock().expect("daemon state lock poisoned");
+                guard.save_off_active = true;
+            }
+
+            if let Err((_, msg)) = self.send_command("save-off").await {
+                let _ = self.send_save_on_cleanup().await;
+                bail!("Failed to send save-off: {msg}");
+            }
+
+            let (snapshot, rx) = self.subscribe_logs();
+            let baseline_seq = snapshot.back().map(|e| e.seq).unwrap_or(0);
+
+            let archive_res = async {
+                if let Err((_, msg)) = self.send_command("save-all flush").await {
+                    bail!("Failed to send save-all flush: {msg}");
+                }
+                self.wait_for_saved_the_game(baseline_seq, rx).await?;
+
+                let server_dir = self.dir.clone();
+                let backup_dir = self.backup_config.backup_dir.clone();
+                tokio::task::spawn_blocking(move || create_archive(&server_dir, &backup_dir))
+                    .await
+                    .context("Backup archive task panicked")?
+            }
+            .await;
+
+            // Always send `save-on`, even on failure or timeout.
+            let save_on_res = self.send_save_on_cleanup().await;
+            let info = archive_res?;
+            if let Err(err) = save_on_res {
+                return Err(err)
+                    .context("Archive created, but failed to re-enable saving with save-on");
+            }
+            info
+        } else {
+            let server_dir = self.dir.clone();
+            let backup_dir = self.backup_config.backup_dir.clone();
+            tokio::task::spawn_blocking(move || create_archive(&server_dir, &backup_dir))
+                .await
+                .context("Backup archive task panicked")??
+        };
+
+        if prune {
+            let backup_dir = self.backup_config.backup_dir.clone();
+            let keep = self.backup_config.keep;
+            tokio::task::spawn_blocking(move || prune_backups(&backup_dir, keep))
+                .await
+                .context("Backup prune task panicked")??;
+        }
+
+        Ok(info)
     }
 }
 
@@ -3212,5 +3534,254 @@ mod tests {
         let _ = monitor.await;
         controller.stop().unwrap();
         assert!(controller.wait_until_stopped(Duration::from_secs(2)).await);
+    }
+
+    #[tokio::test]
+    async fn backup_running_sends_save_off_flush_and_always_save_on() {
+        let tmp = std::env::temp_dir().join(format!("portunus-snapshot-ok-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let server_dir = tmp.join("server");
+        let backup_dir = tmp.join("backups");
+        fs::create_dir_all(&server_dir).unwrap();
+        fs::write(server_dir.join("world.dat"), b"hello-world").unwrap();
+
+        let sent_commands = Arc::new(Mutex::new(Vec::new()));
+        let exit_notify = Arc::new(Notify::new());
+        let runner = RecordingRunner {
+            sent_commands: Arc::clone(&sent_commands),
+            exit_notify,
+        };
+        let controller = Arc::new(DaemonController::new_with_config(
+            server_dir,
+            Arc::new(PodmanRuntime::new(runner)),
+            Arc::new(MockPreparer {
+                delay: Duration::ZERO,
+            }),
+            Duration::from_secs(5),
+            None,
+            None,
+            BackupConfig {
+                backup_dir: backup_dir.clone(),
+                ..BackupConfig::default()
+            },
+            Duration::from_secs(2),
+        ));
+
+        controller.start(None).unwrap();
+        for _ in 0..40 {
+            if controller.status().status == ServerState::Running {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(controller.status().status, ServerState::Running);
+
+        // Spawn a task that watches for `save-all flush` and emits `Saved the game` into logs.
+        let ctrl_for_log = Arc::clone(&controller);
+        let cmds_for_log = Arc::clone(&sent_commands);
+        tokio::spawn(async move {
+            for _ in 0..100 {
+                if cmds_for_log
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|c| c.trim() == "save-all flush")
+                {
+                    ctrl_for_log.push_log_line("[12:00:00 INFO]: Saved the game".to_string());
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+
+        controller.trigger_backup().unwrap();
+        controller.wait_for_backup_or_restore_idle().await;
+
+        assert!(controller.status().last_error.is_none());
+        assert_eq!(crate::backup::list_backups(&backup_dir).unwrap().len(), 1);
+        let cmds = sent_commands.lock().unwrap().clone();
+        assert_eq!(cmds, vec!["save-off\n", "save-all flush\n", "save-on\n"]);
+
+        controller.stop().unwrap();
+        assert!(controller.wait_until_stopped(Duration::from_secs(2)).await);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn backup_running_timeout_writes_no_archive_and_still_sends_save_on() {
+        let tmp =
+            std::env::temp_dir().join(format!("portunus-snapshot-timeout-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let server_dir = tmp.join("server");
+        let backup_dir = tmp.join("backups");
+        fs::create_dir_all(&server_dir).unwrap();
+        fs::write(server_dir.join("world.dat"), b"hello-world").unwrap();
+
+        let sent_commands = Arc::new(Mutex::new(Vec::new()));
+        let exit_notify = Arc::new(Notify::new());
+        let runner = RecordingRunner {
+            sent_commands: Arc::clone(&sent_commands),
+            exit_notify,
+        };
+        let controller = Arc::new(DaemonController::new_with_config(
+            server_dir,
+            Arc::new(PodmanRuntime::new(runner)),
+            Arc::new(MockPreparer {
+                delay: Duration::ZERO,
+            }),
+            Duration::from_secs(5),
+            None,
+            None,
+            BackupConfig {
+                backup_dir: backup_dir.clone(),
+                ..BackupConfig::default()
+            },
+            Duration::from_millis(80),
+        ));
+
+        controller.start(None).unwrap();
+        for _ in 0..40 {
+            if controller.status().status == ServerState::Running {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Never emit "Saved the game" -> flush times out.
+        controller.trigger_backup().unwrap();
+        controller.wait_for_backup_or_restore_idle().await;
+
+        let status = controller.status();
+        assert!(!status.backing_up);
+        assert!(status
+            .last_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("Saved the game"));
+        assert!(crate::backup::list_backups(&backup_dir).unwrap().is_empty());
+        let cmds = sent_commands.lock().unwrap().clone();
+        assert_eq!(cmds, vec!["save-off\n", "save-all flush\n", "save-on\n"]);
+
+        controller.stop().unwrap();
+        assert!(controller.wait_until_stopped(Duration::from_secs(2)).await);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn backup_while_stopped_archives_without_waking_server() {
+        let tmp =
+            std::env::temp_dir().join(format!("portunus-backup-stopped-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let server_dir = tmp.join("server");
+        let backup_dir = tmp.join("backups");
+        fs::create_dir_all(&server_dir).unwrap();
+        fs::write(server_dir.join("server.properties"), "motd=Stopped\n").unwrap();
+
+        let sent_commands = Arc::new(Mutex::new(Vec::new()));
+        let exit_notify = Arc::new(Notify::new());
+        let runner = RecordingRunner {
+            sent_commands: Arc::clone(&sent_commands),
+            exit_notify,
+        };
+        let controller = Arc::new(DaemonController::new_with_config(
+            server_dir,
+            Arc::new(PodmanRuntime::new(runner)),
+            Arc::new(MockPreparer {
+                delay: Duration::ZERO,
+            }),
+            Duration::from_secs(5),
+            None,
+            None,
+            BackupConfig {
+                backup_dir: backup_dir.clone(),
+                ..BackupConfig::default()
+            },
+            Duration::from_secs(2),
+        ));
+
+        controller.trigger_backup().unwrap();
+        controller.wait_for_backup_or_restore_idle().await;
+
+        let status = controller.status();
+        assert_eq!(status.status, ServerState::Stopped);
+        assert!(!status.backing_up);
+        assert!(status.last_error.is_none());
+        assert_eq!(crate::backup::list_backups(&backup_dir).unwrap().len(), 1);
+        assert!(sent_commands.lock().unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn stop_waits_for_save_on_and_idle_monitor_skips_during_backup() {
+        let tmp =
+            std::env::temp_dir().join(format!("portunus-backup-stop-wait-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let server_dir = tmp.join("server");
+        let backup_dir = tmp.join("backups");
+        fs::create_dir_all(&server_dir).unwrap();
+        fs::write(server_dir.join("world.dat"), b"hello-world").unwrap();
+
+        let sent_commands = Arc::new(Mutex::new(Vec::new()));
+        let exit_notify = Arc::new(Notify::new());
+        let runner = RecordingRunner {
+            sent_commands: Arc::clone(&sent_commands),
+            exit_notify,
+        };
+        let controller = Arc::new(DaemonController::new_with_config(
+            server_dir,
+            Arc::new(PodmanRuntime::new(runner)),
+            Arc::new(MockPreparer {
+                delay: Duration::ZERO,
+            }),
+            Duration::from_secs(5),
+            None,
+            Some(Duration::from_millis(1)),
+            BackupConfig {
+                backup_dir: backup_dir.clone(),
+                ..BackupConfig::default()
+            },
+            Duration::from_secs(2),
+        ));
+
+        controller.start(None).unwrap();
+        for _ in 0..40 {
+            if controller.status().status == ServerState::Running {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        controller.trigger_backup().unwrap();
+        for _ in 0..40 {
+            if sent_commands
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c.trim() == "save-all flush")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Idle ping while backing up must NOT trigger auto-stop.
+        assert!(!controller.record_idle_ping(Ok(0), tokio::time::Instant::now()));
+        assert_eq!(controller.status().status, ServerState::Running);
+
+        // User calls stop while backup is waiting for "Saved the game".
+        controller.stop().unwrap();
+        assert_eq!(controller.status().status, ServerState::Stopping);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        // Server must still be waiting for `save-on` before stopping.
+        assert_eq!(controller.status().status, ServerState::Stopping);
+
+        // Emit "Saved the game" -> backup finishes, sends `save-on`, and THEN stop proceeds.
+        controller.push_log_line("[12:00:00 INFO]: Saved the game".to_string());
+        assert!(controller.wait_until_stopped(Duration::from_secs(2)).await);
+
+        let cmds = sent_commands.lock().unwrap().clone();
+        assert_eq!(cmds, vec!["save-off\n", "save-all flush\n", "save-on\n"]);
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
