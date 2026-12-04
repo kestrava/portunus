@@ -37,7 +37,9 @@ cleanup() {
         rm -rf "$TMP_DIR"
     fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 usage() {
     cat <<'EOF'
@@ -221,7 +223,7 @@ install_packages() {
     fi
 
     # shellcheck disable=SC2086
-    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq $pkgs
+    sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq $pkgs
 }
 
 configure_subids() {
@@ -319,9 +321,11 @@ install_binary_and_path() {
     info "Installed binary to ${INSTALL_BIN}"
 
     added_profile=0
+    path_missing=0
     case ":${PATH}:" in
         *":${HOME}/.local/bin:"*) ;;
         *)
+            path_missing=1
             profile="${HOME}/.profile"
             if ! grep -q '\.local/bin' "$profile" 2>/dev/null; then
                 cat <<'EOF' >> "$profile"
@@ -335,6 +339,7 @@ EOF
             fi
             ;;
     esac
+    PATH_MISSING="$path_missing"
     PATH_UPDATED="$added_profile"
 }
 
@@ -394,8 +399,12 @@ print_summary() {
     printf '  Backups        : %s\n' "$BACKUP_DIR"
     printf '\n'
     printf 'Run the SSH tunnel command on your laptop, then open http://127.0.0.1:8080 in your browser.\n'
-    if [ "${PATH_UPDATED:-0}" -eq 1 ]; then
-        printf '\nNOTE: Added ~/.local/bin to ~/.profile. Run ". ~/.profile" or open a new shell to use "portunus" directly.\n'
+    if [ "${PATH_MISSING:-0}" -eq 1 ]; then
+        if [ "${PATH_UPDATED:-0}" -eq 1 ]; then
+            printf '\nNOTE: Added ~/.local/bin to ~/.profile. Run ". ~/.profile" or open a new shell to use "portunus" directly.\n'
+        else
+            printf '\nNOTE: ~/.local/bin is not in your current PATH. Run ". ~/.profile" (or open a new shell) to use "portunus" directly.\n'
+        fi
     fi
 }
 
