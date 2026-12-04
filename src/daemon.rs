@@ -11,7 +11,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use axum::extract::{Query, Request, State};
+use axum::body::Body;
+use axum::extract::{Path as AxumPath, Query, Request, State};
 use axum::http::{header, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -20,13 +21,14 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::stream::{self, Stream};
 use serde::{Deserialize, Serialize};
+use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::{broadcast, Notify};
 
 use crate::backup::{
-    create_archive, default_backup_dir, has_changes_since_last_backup, is_catchup_due,
-    next_scheduled_run, prune_backups, resolve_backup_path, restore_archive, BackupConfig,
-    BackupInfo,
+    create_archive, default_backup_dir, delete_backup, has_changes_since_last_backup,
+    is_catchup_due, list_backups, next_scheduled_run, prune_backups, resolve_backup_path,
+    restore_archive, BackupConfig, BackupInfo,
 };
 use crate::container::{
     container_name_for_dir, ContainerRuntime, PodmanRuntime, ServerStopSender, SystemCommandRunner,
@@ -102,6 +104,11 @@ pub struct CommandRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommandResponse {
     pub ok: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupListResponse {
+    pub backups: Vec<BackupInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1324,6 +1331,32 @@ impl DaemonController {
             eprintln!("Failed to ensure sleep listener after restore: {err:#}");
         }
     }
+
+    pub fn delete_backup_by_id(&self, id: &str) -> Result<(), (StatusCode, String)> {
+        let path = resolve_backup_path(&self.backup_config.backup_dir, id)
+            .map_err(|err| (StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+
+        {
+            let guard = self.inner.lock().expect("daemon state lock poisoned");
+            if guard.backing_up || guard.restoring {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "Cannot delete a backup while a backup or restore is in progress.".to_string(),
+                ));
+            }
+        }
+
+        if !path.is_file() {
+            return Err((StatusCode::NOT_FOUND, format!("Backup '{id}' not found.")));
+        }
+
+        delete_backup(&self.backup_config.backup_dir, id)
+            .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
+        let msg = format!("Deleted backup '{id}'.");
+        println!("{msg}");
+        self.push_log_line(msg);
+        Ok(())
+    }
 }
 
 fn read_lines_lossy<R: Read>(reader: R, mut on_line: impl FnMut(String)) {
@@ -1414,6 +1447,13 @@ pub fn router(controller: Arc<DaemonController>) -> Router {
         .route("/server/stop", post(handle_stop))
         .route("/server/command", post(handle_command))
         .route("/server/logs/stream", get(handle_logs_stream))
+        .route(
+            "/server/backups",
+            get(handle_list_backups).post(handle_create_backup),
+        )
+        .route("/server/backups/{id}", get(handle_download_backup))
+        .route("/server/backups/{id}/restore", post(handle_restore_backup))
+        .route("/server/backups/{id}/delete", post(handle_delete_backup))
         .with_state(controller)
 }
 
@@ -1719,6 +1759,121 @@ async fn handle_command(
     Json(req): Json<CommandRequest>,
 ) -> Response {
     match controller.send_command(&req.command).await {
+        Ok(()) => (StatusCode::OK, Json(CommandResponse { ok: true })).into_response(),
+        Err((code, error)) => (code, Json(ErrorResponse { error })).into_response(),
+    }
+}
+
+async fn handle_list_backups(State(controller): State<Arc<DaemonController>>) -> Response {
+    let backup_dir = controller.backup_config.backup_dir.clone();
+    match tokio::task::spawn_blocking(move || list_backups(&backup_dir)).await {
+        Ok(Ok(backups)) => (StatusCode::OK, Json(BackupListResponse { backups })).into_response(),
+        Ok(Err(err)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse {
+                error: format!("Failed to list backups: {err:#}"),
+            }),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse {
+                error: format!("Backup list task panicked: {err}"),
+            }),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_create_backup(State(controller): State<Arc<DaemonController>>) -> Response {
+    match controller.trigger_backup() {
+        Ok(status) => (StatusCode::ACCEPTED, Json(status)).into_response(),
+        Err((code, error)) => (code, Json(ErrorResponse { error })).into_response(),
+    }
+}
+
+async fn handle_download_backup(
+    State(controller): State<Arc<DaemonController>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let path = match resolve_backup_path(&controller.backup_config.backup_dir, &id) {
+        Ok(p) => p,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ErrorResponse {
+                    error: format!("{err:#}"),
+                }),
+            )
+                .into_response();
+        }
+    };
+
+    let file = match tokio::fs::File::open(&path).await {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(ErrorResponse {
+                    error: format!("Backup '{id}' not found."),
+                }),
+            )
+                .into_response();
+        }
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: format!("Failed to open backup '{id}': {err}"),
+                }),
+            )
+                .into_response();
+        }
+    };
+
+    let size = file.metadata().await.map(|m| m.len()).ok();
+    let stream = stream::unfold(file, |mut f| async move {
+        let mut buf = vec![0u8; 64 * 1024];
+        match f.read(&mut buf).await {
+            Ok(0) => None,
+            Ok(n) => {
+                buf.truncate(n);
+                Some((Ok::<_, std::io::Error>(axum::body::Bytes::from(buf)), f))
+            }
+            Err(err) => Some((Err(err), f)),
+        }
+    });
+
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/zstd")
+        .header(
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{id}\""),
+        );
+    if let Some(len) = size {
+        builder = builder.header(header::CONTENT_LENGTH, len.to_string());
+    }
+    builder
+        .body(Body::from_stream(stream))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn handle_restore_backup(
+    State(controller): State<Arc<DaemonController>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    match controller.trigger_restore(&id) {
+        Ok(status) => (StatusCode::ACCEPTED, Json(status)).into_response(),
+        Err((code, error)) => (code, Json(ErrorResponse { error })).into_response(),
+    }
+}
+
+async fn handle_delete_backup(
+    State(controller): State<Arc<DaemonController>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    match controller.delete_backup_by_id(&id) {
         Ok(()) => (StatusCode::OK, Json(CommandResponse { ok: true })).into_response(),
         Err((code, error)) => (code, Json(ErrorResponse { error })).into_response(),
     }
@@ -4126,6 +4281,184 @@ mod tests {
 
         let _ = shutdown_tx.send(true);
         let _ = sched.await;
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn backup_api_and_concurrency_guards() {
+        let tmp = std::env::temp_dir().join(format!("portunus-backup-api-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let server_dir = tmp.join("server");
+        let backup_dir = tmp.join("backups");
+        fs::create_dir_all(&server_dir).unwrap();
+        fs::write(server_dir.join("world.dat"), b"initial-state").unwrap();
+
+        let exit_notify = Arc::new(Notify::new());
+        let runner = RecordingRunner {
+            sent_commands: Arc::new(Mutex::new(Vec::new())),
+            exit_notify,
+        };
+        let controller = Arc::new(DaemonController::new_with_config(
+            server_dir.clone(),
+            Arc::new(PodmanRuntime::new(runner)),
+            Arc::new(MockPreparer {
+                delay: Duration::ZERO,
+            }),
+            Duration::from_secs(5),
+            None,
+            None,
+            BackupConfig {
+                backup_dir: backup_dir.clone(),
+                ..BackupConfig::default()
+            },
+            Duration::from_secs(2),
+        ));
+
+        let app = router(Arc::clone(&controller));
+        let web_app = web_router(Arc::clone(&controller), 8080);
+
+        // 1. POST /server/backups creates a backup.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/server/backups")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        controller.wait_for_backup_or_restore_idle().await;
+
+        // 2. GET /server/backups lists it.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/server/backups")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let list: BackupListResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(list.backups.len(), 1);
+        let id = list.backups[0].id.clone();
+
+        // 3. GET /server/backups/{id} downloads it.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/server/backups/{id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let dl_bytes = http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        assert_eq!(dl_bytes.len() as u64, list.backups[0].size_bytes);
+
+        // 4. While restoring, start and second restore/backup return 409 Conflict.
+        {
+            let mut guard = controller.inner.lock().unwrap();
+            guard.restoring = true;
+        }
+        let start_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/server/start")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(start_resp.status(), StatusCode::CONFLICT);
+        let backup_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/server/backups")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(backup_resp.status(), StatusCode::CONFLICT);
+        {
+            let mut guard = controller.inner.lock().unwrap();
+            guard.restoring = false;
+        }
+
+        // 5. POST /server/backups/{id}/delete without JSON Content-Type is rejected on web_router.
+        let csrf_resp = web_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/server/backups/{id}/delete"))
+                    .header("Host", "127.0.0.1:8080")
+                    .header("Origin", "http://127.0.0.1:8080")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(csrf_resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+        // 6. POST /server/backups/{id}/restore restores the backup.
+        fs::write(server_dir.join("world.dat"), b"changed").unwrap();
+        let restore_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/server/backups/{id}/restore"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(restore_resp.status(), StatusCode::ACCEPTED);
+        controller.wait_for_backup_or_restore_idle().await;
+        assert_eq!(
+            fs::read(server_dir.join("world.dat")).unwrap(),
+            b"initial-state"
+        );
+
+        // 7. POST /server/backups/{id}/delete deletes it.
+        let del_resp = web_app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/server/backups/{id}/delete"))
+                    .header("Host", "127.0.0.1:8080")
+                    .header("Origin", "http://127.0.0.1:8080")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_resp.status(), StatusCode::OK);
+        assert!(!backup_dir.join(&id).exists());
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }
