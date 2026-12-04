@@ -6,6 +6,7 @@ Wants=network-online.target
 [Service]
 # Adjust the binary path and --dir path below to match your setup.
 # Sleep-to-zero mode is enabled by default (10m idle timeout); pass --no-sleep or --idle-minutes <N> if needed.
+# Nightly backups are enabled by default (04:00 local, keep 7 in sibling backups dir); pass --backup-at HH:MM, --no-auto-backup, --backup-keep <N>, or --backup-dir <PATH> if needed.
 ExecStart=%h/.local/bin/portunus daemon --dir %h/portunus/server
 KillMode=mixed
 TimeoutStopSec=120

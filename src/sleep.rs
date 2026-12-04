@@ -22,6 +22,8 @@ pub const DEFAULT_MAX_PLAYERS: u32 = 20;
 pub const SLEEPING_MOTD: &str = "Sleeping - join to wake up";
 pub const WAKING_MOTD: &str = "Waking up...";
 pub const DISCONNECT_MESSAGE: &str = "Waking up - reconnect in about a minute";
+pub const RESTORING_MESSAGE: &str = "Restoring a backup - try again shortly";
+pub const BACKING_UP_DISCONNECT_MESSAGE: &str = "Backup in progress - try again shortly";
 
 const MAX_SERVER_ADDR_CHARS: usize = 255;
 const MAX_USERNAME_CHARS: usize = 16;
@@ -395,9 +397,13 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
             };
             parse_status_request(&status_bytes)?;
 
-            let motd = match controller.status().status {
-                ServerState::Starting => WAKING_MOTD,
-                _ => SLEEPING_MOTD,
+            let status = controller.status();
+            let motd = if status.restoring {
+                RESTORING_MESSAGE
+            } else if status.status == ServerState::Starting {
+                WAKING_MOTD
+            } else {
+                SLEEPING_MOTD
             };
             let max_players = read_max_players(controller.dir());
             let response = build_status_response(handshake.protocol_version, max_players, motd);
@@ -421,6 +427,22 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 return Ok(());
             };
             let _ = parse_login_start(&login_bytes)?;
+
+            let status = controller.status();
+            if status.restoring {
+                let disconnect = build_login_disconnect(RESTORING_MESSAGE);
+                stream.write_all(&disconnect).await?;
+                stream.flush().await?;
+                println!("A player tried to join while restoring a backup.");
+                return Ok(());
+            }
+            if status.backing_up {
+                let disconnect = build_login_disconnect(BACKING_UP_DISCONNECT_MESSAGE);
+                stream.write_all(&disconnect).await?;
+                stream.flush().await?;
+                println!("A player tried to join while a backup is in progress.");
+                return Ok(());
+            }
 
             let disconnect = build_login_disconnect(DISCONNECT_MESSAGE);
             stream.write_all(&disconnect).await?;
@@ -981,5 +1003,72 @@ mod tests {
 
         // Port is now closed; query_online_players should return Err.
         assert!(query_online_players(addr).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn sleep_listener_refuses_wake_and_shows_restoring_message_while_restoring() {
+        let tmp =
+            std::env::temp_dir().join(format!("portunus-sleep-restore-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let spawned = Arc::new(AtomicBool::new(false));
+        let runner = SleepTestRunner {
+            spawned: Arc::clone(&spawned),
+            spawn_notify: Arc::new(Notify::new()),
+            exit_notify: Arc::new(Notify::new()),
+        };
+
+        let controller = Arc::new(DaemonController::new_with_sleep(
+            tmp.clone(),
+            Arc::new(PodmanRuntime::new(runner)),
+            Arc::new(SleepTestPreparer {
+                gate: Arc::new(Mutex::new(None)),
+            }),
+            Duration::from_secs(5),
+            Some("127.0.0.1:0".parse().unwrap()),
+            None,
+        ));
+
+        controller.ensure_sleep_listener().await.unwrap();
+        let addr = controller.sleep_local_addr().unwrap();
+
+        controller.set_restoring_for_test(true);
+
+        // Status ping sees RESTORING_MESSAGE.
+        let (json, _) = send_status_ping(addr, 769).await;
+        assert_eq!(json["description"]["text"], RESTORING_MESSAGE);
+
+        // Login attempt sees RESTORING_MESSAGE and does not wake server.
+        {
+            let mut login_stream = TcpStream::connect(addr).await.unwrap();
+            login_stream
+                .write_all(&make_handshake_packet(769, "localhost", 25565, 2))
+                .await
+                .unwrap();
+            login_stream
+                .write_all(&make_login_start_packet("Steve", true))
+                .await
+                .unwrap();
+            login_stream.flush().await.unwrap();
+
+            let disc_pkt = read_packet(&mut login_stream, 65536)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut cursor = disc_pkt.as_slice();
+            assert_eq!(read_varint_slice(&mut cursor).unwrap(), 0x00);
+            let disc_json: serde_json::Value =
+                serde_json::from_str(&read_mc_string(&mut cursor, 32767).unwrap()).unwrap();
+            assert_eq!(disc_json["text"], RESTORING_MESSAGE);
+        }
+
+        assert_eq!(controller.status().status, ServerState::Stopped);
+        assert!(!spawned.load(Ordering::SeqCst));
+        assert!(controller.start(None).is_err());
+
+        controller.set_restoring_for_test(false);
+        controller.shutdown().await;
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
