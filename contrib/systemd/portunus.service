@@ -4,7 +4,11 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
+# Adjust the binary path and --dir path below to match your setup.
+# Sleep-to-zero mode is enabled by default (10m idle timeout); pass --no-sleep or --idle-minutes <N> if needed.
 ExecStart=%h/.local/bin/portunus daemon --dir %h/portunus/server
+KillMode=mixed
+TimeoutStopSec=120
 Restart=on-failure
 RestartSec=5
 

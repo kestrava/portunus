@@ -31,10 +31,10 @@ enum Commands {
         /// TCP port for the local web UI (bound to 127.0.0.1 only)
         #[arg(long, default_value_t = 8080)]
         web_port: u16,
-        /// Listen on port 25565 while stopped and wake the server when a player joins
+        /// Disable sleep-to-zero mode (do not listen on port 25565 while stopped or auto-stop when idle)
         #[arg(long)]
-        sleep: bool,
-        /// Minutes with 0 players before auto-stopping when --sleep is enabled
+        no_sleep: bool,
+        /// Minutes with 0 players before auto-stopping when sleep mode is enabled
         #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..))]
         idle_minutes: u64,
     },
@@ -65,9 +65,9 @@ async fn main() -> ExitCode {
         Commands::Daemon {
             dir,
             web_port,
-            sleep,
+            no_sleep,
             idle_minutes,
-        } => daemon::run_daemon(&dir, &socket_path, web_port, sleep, idle_minutes).await,
+        } => daemon::run_daemon(&dir, &socket_path, web_port, !no_sleep, idle_minutes).await,
         Commands::Start { mc_version } => {
             client::start_command(&socket_path, mc_version.as_deref()).await
         }
@@ -82,5 +82,34 @@ async fn main() -> ExitCode {
             eprintln!("Error: {err:#}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn daemon_cli_enables_sleep_by_default_and_allows_no_sleep_opt_out() {
+        let default_cli = Cli::try_parse_from(["portunus", "daemon"]).unwrap();
+        match default_cli.command {
+            Commands::Daemon {
+                no_sleep,
+                idle_minutes,
+                ..
+            } => {
+                assert!(!no_sleep);
+                assert_eq!(idle_minutes, 10);
+            }
+            _ => panic!("expected Daemon subcommand"),
+        }
+
+        let opt_out_cli = Cli::try_parse_from(["portunus", "daemon", "--no-sleep"]).unwrap();
+        match opt_out_cli.command {
+            Commands::Daemon { no_sleep, .. } => assert!(no_sleep),
+            _ => panic!("expected Daemon subcommand"),
+        }
+
+        assert!(Cli::try_parse_from(["portunus", "daemon", "--sleep"]).is_err());
     }
 }

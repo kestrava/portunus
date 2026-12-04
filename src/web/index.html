@@ -711,8 +711,16 @@
 
         const hasIdle = currentState === "running" && typeof data.idle_seconds_remaining === "number";
         if (hasIdle) {
-          const mins = Math.ceil(data.idle_seconds_remaining / 60);
-          idleCountdown.textContent = "Sleeping in " + mins + " min";
+          const secs = Math.max(0, Math.round(data.idle_seconds_remaining));
+          let label;
+          if (secs >= 60) {
+            const mins = Math.floor(secs / 60);
+            const rem = secs % 60;
+            label = rem > 0 ? mins + "m " + rem + "s" : mins + "m";
+          } else {
+            label = secs + "s";
+          }
+          idleCountdown.textContent = "Sleeping in " + label;
           idleCountdown.hidden = false;
         } else {
           idleCountdown.textContent = "";
