@@ -490,6 +490,82 @@
       font-weight: 600;
     }
 
+    .backups-list {
+      margin: 14px 0 0;
+      padding: 0;
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      max-height: 280px;
+      overflow-y: auto;
+    }
+
+    .backup-empty {
+      margin: 14px 0 0;
+      font-size: 13px;
+      color: var(--text-muted);
+      font-style: italic;
+    }
+
+    .backup-item {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      padding: 10px;
+      border-radius: 8px;
+      background: var(--surface-muted);
+      border: 1px solid var(--border);
+    }
+
+    .backup-info {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .backup-time {
+      font-size: 13px;
+      font-weight: 600;
+    }
+
+    .backup-size {
+      font-size: 12px;
+      font-family: var(--mono);
+      color: var(--text-muted);
+    }
+
+    .backup-actions {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .btn-sm {
+      padding: 5px 10px;
+      font-size: 12px;
+      border-radius: 6px;
+      font-weight: 600;
+      text-decoration: none;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      cursor: pointer;
+    }
+
+    .btn-sm:hover:not(:disabled) {
+      border-color: var(--text-muted);
+    }
+
+    .btn-sm-danger {
+      color: var(--danger);
+    }
+
     @media (max-width: 600px) {
       .card {
         padding: 16px;
@@ -579,6 +655,8 @@
           <div class="card-header">
             <h2 id="status-heading" class="card-title">Server Status</h2>
             <div class="status-badges">
+              <span id="backing-up-badge" class="sleeping-badge" hidden>backing up</span>
+              <span id="restoring-badge" class="sleeping-badge" hidden>restoring</span>
               <span id="sleeping-badge" class="sleeping-badge" hidden>sleeping</span>
               <div id="status-pill" class="status-pill" data-state="stopped" aria-live="polite">
                 <span class="status-dot" aria-hidden="true"></span>
@@ -621,6 +699,16 @@
           </p>
           <ul id="history-list" class="history" aria-live="polite"></ul>
         </section>
+
+        <section class="card" aria-labelledby="backups-heading">
+          <div class="card-header">
+            <h2 id="backups-heading" class="card-title">Backups</h2>
+            <button id="backup-now-btn" type="button" class="btn-secondary btn-sm">Back up now</button>
+          </div>
+          <div id="backup-error-banner" class="banner banner-error" role="alert" hidden></div>
+          <p id="backups-empty" class="backup-empty">No backups yet.</p>
+          <ul id="backups-list" class="backups-list" hidden></ul>
+        </section>
       </div>
 
       <section class="card logs-card" aria-labelledby="logs-heading">
@@ -648,6 +736,8 @@
       const pollText = document.getElementById("poll-text");
       const statusPill = document.getElementById("status-pill");
       const statusText = document.getElementById("status-text");
+      const backingUpBadge = document.getElementById("backing-up-badge");
+      const restoringBadge = document.getElementById("restoring-badge");
       const sleepingBadge = document.getElementById("sleeping-badge");
       const statusMeta = document.getElementById("status-meta");
       const playersBadge = document.getElementById("players-badge");
@@ -661,12 +751,19 @@
       const sendBtn = document.getElementById("send-btn");
       const consoleHint = document.getElementById("console-hint");
       const historyList = document.getElementById("history-list");
+      const backupNowBtn = document.getElementById("backup-now-btn");
+      const backupErrorBanner = document.getElementById("backup-error-banner");
+      const backupsEmpty = document.getElementById("backups-empty");
+      const backupsList = document.getElementById("backups-list");
       const logOutput = document.getElementById("log-output");
       const logsStatus = document.getElementById("logs-status");
       const jumpBottomBtn = document.getElementById("jump-bottom-btn");
 
       let currentState = "stopped";
+      let backingUp = false;
+      let restoring = false;
       let actionInFlight = false;
+      let cachedBackups = [];
       const sentHistory = [];
       let historyCursor = -1;
       let autoScroll = true;
@@ -682,8 +779,20 @@
         }
       }
 
+      function formatBytes(bytes) {
+        const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+        let val = bytes;
+        let idx = 0;
+        while (val >= 1024 && idx + 1 < units.length) {
+          val /= 1024;
+          idx += 1;
+        }
+        return idx === 0 ? bytes + " B" : val.toFixed(1) + " " + units[idx];
+      }
+
       function updateControls() {
-        startBtn.disabled = actionInFlight || currentState !== "stopped";
+        const busyBackupOrRestore = backingUp || restoring;
+        startBtn.disabled = actionInFlight || busyBackupOrRestore || currentState !== "stopped";
         stopBtn.disabled = actionInFlight || currentState !== "running";
 
         const canSend = currentState === "running";
@@ -692,12 +801,22 @@
         consoleHint.textContent = canSend
           ? "Send a server command (without needing a leading /). Use the Stop button to stop the server."
           : "Server must be running to send console commands. Use the Stop button to stop the server.";
+
+        const transitionBusy = currentState === "starting" || currentState === "stopping";
+        backupNowBtn.disabled = actionInFlight || busyBackupOrRestore || transitionBusy;
+        backupNowBtn.textContent = backingUp ? "Backing up…" : "Back up now";
+        renderBackups();
       }
 
       function applyStatus(data) {
+        const wasBusy = backingUp || restoring;
         currentState = data.status || "stopped";
+        backingUp = Boolean(data.backing_up);
+        restoring = Boolean(data.restoring);
         statusPill.dataset.state = currentState;
         statusText.textContent = currentState;
+        backingUpBadge.hidden = !backingUp;
+        restoringBadge.hidden = !restoring;
         sleepingBadge.hidden = !data.sleeping;
 
         const hasPlayers = currentState === "running" && typeof data.online_players === "number";
@@ -738,6 +857,9 @@
         pollBadge.classList.remove("offline");
         pollText.textContent = "Live · 2s";
         updateControls();
+        if (wasBusy && !backingUp && !restoring) {
+          fetchBackups();
+        }
       }
 
       async function fetchStatus() {
@@ -926,7 +1048,132 @@
         };
       }
 
+      function renderBackups() {
+        const busy = actionInFlight || backingUp || restoring || currentState === "starting" || currentState === "stopping";
+        backupsList.innerHTML = "";
+        if (!cachedBackups.length) {
+          backupsEmpty.hidden = false;
+          backupsList.hidden = true;
+          return;
+        }
+        backupsEmpty.hidden = true;
+        backupsList.hidden = false;
+
+        cachedBackups.forEach(function (b) {
+          const li = document.createElement("li");
+          li.className = "backup-item";
+
+          const info = document.createElement("div");
+          info.className = "backup-info";
+
+          const timeEl = document.createElement("span");
+          timeEl.className = "backup-time";
+          const dt = typeof b.created_at_unix === "number" ? new Date(b.created_at_unix * 1000) : new Date(b.created_at);
+          timeEl.textContent = isNaN(dt.getTime()) ? b.id : dt.toLocaleString();
+          timeEl.title = b.id;
+
+          const sizeEl = document.createElement("span");
+          sizeEl.className = "backup-size";
+          sizeEl.textContent = formatBytes(b.size_bytes || 0);
+
+          info.appendChild(timeEl);
+          info.appendChild(sizeEl);
+
+          const actions = document.createElement("div");
+          actions.className = "backup-actions";
+
+          const restoreBtn = document.createElement("button");
+          restoreBtn.type = "button";
+          restoreBtn.className = "btn-sm";
+          restoreBtn.textContent = restoring ? "Restoring…" : "Restore";
+          restoreBtn.disabled = busy;
+          restoreBtn.addEventListener("click", async function () {
+            const ok = window.confirm(
+              "Restore backup '" + b.id + "'? This will stop the server (if running), take a safety backup, and replace the server directory contents."
+            );
+            if (!ok) return;
+            actionInFlight = true;
+            setBanner(backupErrorBanner, "");
+            updateControls();
+            try {
+              const data = await postJson("/server/backups/" + encodeURIComponent(b.id) + "/restore", {});
+              applyStatus(data);
+            } catch (err) {
+              setBanner(backupErrorBanner, err.message);
+            } finally {
+              actionInFlight = false;
+              updateControls();
+            }
+          });
+
+          const downloadLink = document.createElement("a");
+          downloadLink.className = "btn-sm";
+          downloadLink.href = "/server/backups/" + encodeURIComponent(b.id);
+          downloadLink.download = b.id;
+          downloadLink.textContent = "Download";
+
+          const deleteBtn = document.createElement("button");
+          deleteBtn.type = "button";
+          deleteBtn.className = "btn-sm btn-sm-danger";
+          deleteBtn.textContent = "Delete";
+          deleteBtn.disabled = busy;
+          deleteBtn.addEventListener("click", async function () {
+            const ok = window.confirm("Delete backup '" + b.id + "'? This cannot be undone.");
+            if (!ok) return;
+            actionInFlight = true;
+            setBanner(backupErrorBanner, "");
+            updateControls();
+            try {
+              await postJson("/server/backups/" + encodeURIComponent(b.id) + "/delete", {});
+              await fetchBackups();
+            } catch (err) {
+              setBanner(backupErrorBanner, err.message);
+            } finally {
+              actionInFlight = false;
+              updateControls();
+            }
+          });
+
+          actions.appendChild(restoreBtn);
+          actions.appendChild(downloadLink);
+          actions.appendChild(deleteBtn);
+          li.appendChild(info);
+          li.appendChild(actions);
+          backupsList.appendChild(li);
+        });
+      }
+
+      async function fetchBackups() {
+        try {
+          const resp = await fetch("/server/backups", { cache: "no-store" });
+          const data = await resp.json();
+          if (!resp.ok) {
+            throw new Error(data.error || ("HTTP " + resp.status));
+          }
+          cachedBackups = Array.isArray(data.backups) ? data.backups : [];
+          renderBackups();
+        } catch (err) {
+          setBanner(backupErrorBanner, err.message);
+        }
+      }
+
+      backupNowBtn.addEventListener("click", async function () {
+        actionInFlight = true;
+        setBanner(backupErrorBanner, "");
+        updateControls();
+        try {
+          const data = await postJson("/server/backups", {});
+          applyStatus(data);
+        } catch (err) {
+          setBanner(backupErrorBanner, err.message);
+        } finally {
+          actionInFlight = false;
+          updateControls();
+        }
+      });
+
       fetchStatus();
+      fetchBackups();
       setInterval(fetchStatus, POLL_INTERVAL_MS);
       connectLogStream();
     })();

@@ -26,9 +26,9 @@ use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::{broadcast, Notify};
 
 use crate::backup::{
-    create_archive, default_backup_dir, delete_backup, has_changes_since_last_backup,
-    is_catchup_due, list_backups, next_scheduled_run, prune_backups, resolve_backup_path,
-    restore_archive, BackupConfig, BackupInfo,
+    create_archive, delete_backup, has_changes_since_last_backup, is_catchup_due, list_backups,
+    next_scheduled_run, prune_backups, resolve_backup_path, restore_archive, BackupConfig,
+    BackupInfo,
 };
 use crate::container::{
     container_name_for_dir, ContainerRuntime, PodmanRuntime, ServerStopSender, SystemCommandRunner,
@@ -257,6 +257,7 @@ impl DaemonController {
         Self::new_with_sleep(dir, runtime, preparer, graceful_stop_timeout, None, None)
     }
 
+    #[cfg(test)]
     pub fn new_with_sleep(
         dir: PathBuf,
         runtime: Arc<dyn ContainerRuntime>,
@@ -266,7 +267,7 @@ impl DaemonController {
         idle_timeout: Option<Duration>,
     ) -> Self {
         let backup_config = BackupConfig {
-            backup_dir: default_backup_dir(&dir),
+            backup_dir: crate::backup::default_backup_dir(&dir),
             ..BackupConfig::default()
         };
         Self::new_with_config(
@@ -2132,19 +2133,22 @@ pub async fn run_daemon(
     web_port: u16,
     sleep: bool,
     idle_minutes: u64,
+    backup_config: BackupConfig,
 ) -> Result<()> {
     let runtime = Arc::new(PodmanRuntime::new(SystemCommandRunner));
     let preparer = Arc::new(DefaultServerPreparer);
     let sleep_addr =
         sleep.then(|| SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, MINECRAFT_PORT)));
     let idle_timeout = sleep.then(|| Duration::from_secs(idle_minutes * 60));
-    let controller = Arc::new(DaemonController::new_with_sleep(
+    let controller = Arc::new(DaemonController::new_with_config(
         dir.to_path_buf(),
         runtime,
         preparer,
         Duration::from_secs(GRACEFUL_STOP_TIMEOUT_SECS),
         sleep_addr,
         idle_timeout,
+        backup_config.clone(),
+        SAVE_FLUSH_TIMEOUT,
     ));
 
     let unix_listener = bind_unix_socket(socket_path)?;
@@ -2174,6 +2178,19 @@ pub async fn run_daemon(
             "Sleep mode enabled: listening on {addr} while stopped (auto-sleep after {idle_minutes}m idle)."
         );
     }
+    match backup_config.backup_at {
+        Some(time) => println!(
+            "Nightly backups enabled: {} local, keep {} (dir: {}).",
+            time.format("%H:%M"),
+            backup_config.keep,
+            backup_config.backup_dir.display()
+        ),
+        None => println!(
+            "Automatic nightly backups disabled (--no-auto-backup); manual backups keep {} (dir: {}).",
+            backup_config.keep,
+            backup_config.backup_dir.display()
+        ),
+    }
 
     let unix_app = router(Arc::clone(&controller));
     let web_app = web_router(Arc::clone(&controller), actual_web_port);
@@ -2193,6 +2210,13 @@ pub async fn run_daemon(
             Arc::new(MinecraftStatusPinger),
             ping_addr,
             IDLE_POLL_INTERVAL,
+            shutdown_rx.clone(),
+        ));
+    }
+
+    if backup_config.backup_at.is_some() {
+        tokio::spawn(run_backup_scheduler(
+            Arc::clone(&controller),
             shutdown_rx.clone(),
         ));
     }
@@ -3419,6 +3443,7 @@ mod tests {
 
     struct LeftoverContainerRunner {
         ps_output: String,
+        #[allow(clippy::type_complexity)]
         calls: Arc<Mutex<Vec<(String, Vec<String>)>>>,
     }
 

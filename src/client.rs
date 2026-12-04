@@ -9,7 +9,9 @@ use hyper::body::Bytes;
 use hyper_util::rt::TokioIo;
 use tokio::net::UnixStream;
 
-use crate::daemon::{CommandRequest, ErrorResponse, ServerState, StatusResponse};
+use crate::daemon::{
+    BackupListResponse, CommandRequest, ErrorResponse, ServerState, StatusResponse,
+};
 
 const CLIENT_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const START_WAIT_TIMEOUT: Duration = Duration::from_secs(300);
@@ -219,6 +221,98 @@ pub async fn console_command(socket_path: &Path, args: &[String]) -> Result<()> 
     }
     println!("Command sent.");
     Ok(())
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut val = bytes as f64;
+    let mut unit = 0;
+    while val >= 1024.0 && unit + 1 < UNITS.len() {
+        val /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{val:.1} {}", UNITS[unit])
+    }
+}
+
+pub async fn backups_command(socket_path: &Path) -> Result<()> {
+    let (code, body) =
+        request_unix_socket(socket_path, Method::GET, "/server/backups", None).await?;
+    if !code.is_success() {
+        bail!("{}", parse_error_message(&body, code));
+    }
+    let list: BackupListResponse =
+        serde_json::from_slice(&body).context("Failed to parse backups response")?;
+    if list.backups.is_empty() {
+        println!("No backups found.");
+        return Ok(());
+    }
+    for b in list.backups {
+        println!("{}\t{}\t{}", b.id, b.created_at, format_bytes(b.size_bytes));
+    }
+    Ok(())
+}
+
+pub async fn backup_command(socket_path: &Path) -> Result<()> {
+    let (code, body) = request_unix_socket(
+        socket_path,
+        Method::POST,
+        "/server/backups",
+        Some(b"{}".to_vec()),
+    )
+    .await?;
+    if !code.is_success() {
+        bail!("{}", parse_error_message(&body, code));
+    }
+
+    println!("Backup started...");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            bail!("Timed out waiting for backup to finish.");
+        }
+        tokio::time::sleep(CLIENT_POLL_INTERVAL).await;
+        let resp = fetch_status(socket_path).await?;
+        if !resp.backing_up {
+            if let Some(err) = resp.last_error {
+                bail!("{err}");
+            }
+            println!("Backup completed.");
+            return Ok(());
+        }
+    }
+}
+
+pub async fn restore_command(socket_path: &Path, id: &str, yes: bool) -> Result<()> {
+    if !yes {
+        bail!("Restore is destructive and replaces the server directory. Pass --yes to confirm.");
+    }
+    let uri = format!("/server/backups/{}/restore", encode_query_component(id));
+    let (code, body) =
+        request_unix_socket(socket_path, Method::POST, &uri, Some(b"{}".to_vec())).await?;
+    if !code.is_success() {
+        bail!("{}", parse_error_message(&body, code));
+    }
+
+    println!("Restoring backup '{id}'...");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            bail!("Timed out waiting for restore to finish.");
+        }
+        tokio::time::sleep(CLIENT_POLL_INTERVAL).await;
+        let resp = fetch_status(socket_path).await?;
+        if !resp.restoring {
+            if let Some(err) = resp.last_error {
+                bail!("{err}");
+            }
+            println!("Restore completed.");
+            return Ok(());
+        }
+    }
 }
 
 #[cfg(test)]
