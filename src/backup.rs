@@ -1,7 +1,9 @@
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Local, NaiveDateTime, NaiveTime, TimeZone};
@@ -65,6 +67,59 @@ pub fn ensure_backup_dir(backup_dir: &Path) -> Result<()> {
         })?;
     }
     Ok(())
+}
+
+pub fn validate_and_resolve_backup_dir(
+    server_dir: &Path,
+    backup_dir: Option<&Path>,
+) -> Result<(PathBuf, PathBuf)> {
+    fs::create_dir_all(server_dir).with_context(|| {
+        format!(
+            "Failed to create server directory '{}'",
+            server_dir.display()
+        )
+    })?;
+    let canon_server = fs::canonicalize(server_dir).with_context(|| {
+        format!(
+            "Failed to canonicalize server directory '{}'",
+            server_dir.display()
+        )
+    })?;
+
+    let raw_backup = backup_dir
+        .map(PathBuf::from)
+        .unwrap_or_else(|| default_backup_dir(&canon_server));
+    ensure_backup_dir(&raw_backup)?;
+    let canon_backup = fs::canonicalize(&raw_backup).with_context(|| {
+        format!(
+            "Failed to canonicalize backup directory '{}'",
+            raw_backup.display()
+        )
+    })?;
+
+    if canon_backup == canon_server {
+        bail!(
+            "Backup directory '{}' must be outside server directory '{}'.",
+            canon_backup.display(),
+            canon_server.display()
+        );
+    }
+    if canon_backup.starts_with(&canon_server) {
+        bail!(
+            "Backup directory '{}' cannot be inside server directory '{}'.",
+            canon_backup.display(),
+            canon_server.display()
+        );
+    }
+    if canon_server.starts_with(&canon_backup) {
+        bail!(
+            "Server directory '{}' cannot be inside backup directory '{}'.",
+            canon_server.display(),
+            canon_backup.display()
+        );
+    }
+
+    Ok((canon_server, canon_backup))
 }
 
 pub fn is_valid_backup_id(id: &str) -> bool {
@@ -176,7 +231,12 @@ fn append_dir_filtered<W: Write>(
     root_dir: &Path,
     current_dir: &Path,
     is_root: bool,
+    cancel: Option<&AtomicBool>,
 ) -> Result<()> {
+    if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+        bail!("Backup cancelled.");
+    }
+
     let mut entries: Vec<_> = fs::read_dir(current_dir)
         .with_context(|| format!("Failed to read directory '{}'", current_dir.display()))?
         .collect::<std::result::Result<Vec<_>, _>>()
@@ -184,6 +244,9 @@ fn append_dir_filtered<W: Write>(
     entries.sort_by_key(|e| e.file_name());
 
     for entry in entries {
+        if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            bail!("Backup cancelled.");
+        }
         let name = entry.file_name();
         if is_root {
             let name_str = name.to_string_lossy();
@@ -206,7 +269,7 @@ fn append_dir_filtered<W: Write>(
             builder.append_dir(rel, &path).with_context(|| {
                 format!("Failed to add directory '{}' to archive", rel.display())
             })?;
-            append_dir_filtered(builder, root_dir, &path, false)?;
+            append_dir_filtered(builder, root_dir, &path, false, cancel)?;
         } else if file_type.is_file() {
             builder
                 .append_path_with_name(&path, rel)
@@ -221,11 +284,23 @@ fn append_dir_filtered<W: Write>(
 }
 
 pub fn create_archive(server_dir: &Path, backup_dir: &Path) -> Result<BackupInfo> {
+    create_archive_cancellable(server_dir, backup_dir, None)
+}
+
+pub fn create_archive_cancellable(
+    server_dir: &Path,
+    backup_dir: &Path,
+    cancel: Option<&AtomicBool>,
+) -> Result<BackupInfo> {
     if !server_dir.is_dir() {
         bail!(
             "Server directory '{}' does not exist or is not a directory.",
             server_dir.display()
         );
+    }
+
+    if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+        bail!("Backup cancelled.");
     }
 
     ensure_backup_dir(backup_dir)?;
@@ -262,7 +337,7 @@ pub fn create_archive(server_dir: &Path, backup_dir: &Path) -> Result<BackupInfo
     let encoder = zstd::Encoder::new(file, 3).context("Failed to initialize zstd encoder")?;
     let mut builder = tar::Builder::new(encoder);
     builder.follow_symlinks(false);
-    append_dir_filtered(&mut builder, server_dir, server_dir, true)?;
+    append_dir_filtered(&mut builder, server_dir, server_dir, true, cancel)?;
 
     let encoder = builder
         .into_inner()
@@ -407,10 +482,14 @@ pub fn is_catchup_due(
     Ok(newest.created_at_unix < today_slot.timestamp())
 }
 
-fn dir_has_newer_mtime(current_dir: &Path, since: SystemTime, is_root: bool) -> Result<bool> {
+fn dir_has_mtime_at_or_after(
+    current_dir: &Path,
+    threshold: SystemTime,
+    is_root: bool,
+) -> Result<bool> {
     if let Ok(meta) = fs::metadata(current_dir) {
         if let Ok(mtime) = meta.modified() {
-            if mtime > since {
+            if mtime >= threshold {
                 return Ok(true);
             }
         }
@@ -434,11 +513,11 @@ fn dir_has_newer_mtime(current_dir: &Path, since: SystemTime, is_root: bool) -> 
         let meta = fs::symlink_metadata(&path)
             .with_context(|| format!("Failed to stat '{}'", path.display()))?;
         if let Ok(mtime) = meta.modified() {
-            if mtime > since {
+            if mtime >= threshold {
                 return Ok(true);
             }
         }
-        if meta.file_type().is_dir() && dir_has_newer_mtime(&path, since, false)? {
+        if meta.file_type().is_dir() && dir_has_mtime_at_or_after(&path, threshold, false)? {
             return Ok(true);
         }
     }
@@ -453,26 +532,16 @@ pub fn has_changes_since_last_backup(server_dir: &Path, backup_dir: &Path) -> Re
     let Some(newest) = backups.first() else {
         return Ok(true);
     };
-    let last_backup_path = backup_dir.join(&newest.id);
-    let last_mtime = fs::metadata(&last_backup_path)
-        .with_context(|| {
-            format!(
-                "Failed to stat last backup '{}'",
-                last_backup_path.display()
-            )
-        })?
-        .modified()
-        .with_context(|| {
-            format!(
-                "Failed to read mtime of last backup '{}'",
-                last_backup_path.display()
-            )
-        })?;
-    dir_has_newer_mtime(server_dir, last_mtime, true)
+    // Compare against the newest backup's start timestamp (1-second filename granularity)
+    // rather than the archive file's finish mtime, so edits made during archiving are detected.
+    let start_secs = u64::try_from(newest.created_at_unix).unwrap_or(0);
+    let threshold = UNIX_EPOCH + Duration::from_secs(start_secs.saturating_add(1));
+    dir_has_mtime_at_or_after(server_dir, threshold, true)
 }
 
 struct TempDirGuard {
     path: PathBuf,
+    disarmed: bool,
 }
 
 impl TempDirGuard {
@@ -480,13 +549,22 @@ impl TempDirGuard {
         fs::create_dir_all(&path).with_context(|| {
             format!("Failed to create temporary directory '{}'", path.display())
         })?;
-        Ok(Self { path })
+        Ok(Self {
+            path,
+            disarmed: false,
+        })
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
     }
 }
 
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+        if !self.disarmed {
+            let _ = fs::remove_dir_all(&self.path);
+        }
     }
 }
 
@@ -546,21 +624,53 @@ fn move_entry(src: &Path, dst: &Path) -> Result<()> {
     }
 }
 
-fn move_dir_contents(from_dir: &Path, to_dir: &Path) -> Result<()> {
-    fs::create_dir_all(to_dir)
-        .with_context(|| format!("Failed to create directory '{}'", to_dir.display()))?;
-    for entry in fs::read_dir(from_dir)
-        .with_context(|| format!("Failed to read directory '{}'", from_dir.display()))?
-    {
-        let entry = entry?;
-        let src = entry.path();
-        let dst = to_dir.join(entry.file_name());
-        move_entry(&src, &dst)?;
+fn remove_path_any(path: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(path)
+        .with_context(|| format!("Failed to stat '{}'", path.display()))?;
+    if meta.file_type().is_dir() {
+        fs::remove_dir_all(path)
+            .with_context(|| format!("Failed to remove directory '{}'", path.display()))?;
+    } else {
+        fs::remove_file(path)
+            .with_context(|| format!("Failed to remove file '{}'", path.display()))?;
     }
     Ok(())
 }
 
+fn is_excluded_top_level(name: &std::ffi::OsStr) -> bool {
+    let s = name.to_string_lossy();
+    EXCLUDED_TOP_LEVEL_DIRS.iter().any(|ex| *ex == s)
+}
+
+fn list_non_excluded_entries(dir: &Path) -> Result<Vec<OsString>> {
+    let mut names = Vec::new();
+    for entry in fs::read_dir(dir)
+        .with_context(|| format!("Failed to read directory '{}'", dir.display()))?
+    {
+        let entry = entry?;
+        let name = entry.file_name();
+        if !is_excluded_top_level(&name) {
+            names.push(name);
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
 pub fn restore_archive(server_dir: &Path, backup_dir: &Path, id: &str, keep: usize) -> Result<()> {
+    restore_archive_with_mover(server_dir, backup_dir, id, keep, move_entry)
+}
+
+fn restore_archive_with_mover<F>(
+    server_dir: &Path,
+    backup_dir: &Path,
+    id: &str,
+    keep: usize,
+    mut mover: F,
+) -> Result<()>
+where
+    F: FnMut(&Path, &Path) -> Result<()>,
+{
     let archive_path = resolve_backup_path(backup_dir, id)?;
     if !archive_path.is_file() {
         bail!("Backup '{id}' not found.");
@@ -570,10 +680,13 @@ pub fn restore_archive(server_dir: &Path, backup_dir: &Path, id: &str, keep: usi
 
     // 1. Take a safety backup of current server_dir before replacing anything.
     // Do NOT prune yet so the target archive and safety backup both remain until restore finishes.
-    if server_dir.is_dir() {
-        create_archive(server_dir, backup_dir)
+    let safety_id = if server_dir.is_dir() {
+        let info = create_archive(server_dir, backup_dir)
             .context("Failed to create safety backup before restore")?;
-    }
+        Some(info.id)
+    } else {
+        None
+    };
 
     // 2. Extract target archive into a staging directory.
     let nanos = SystemTime::now()
@@ -598,26 +711,78 @@ pub fn restore_archive(server_dir: &Path, backup_dir: &Path, id: &str, keep: usi
             .with_context(|| format!("Failed to extract backup '{}'", archive_path.display()))?;
     }
 
-    // 3. Swap contents of server_dir without renaming server_dir itself.
+    // 3. Swap contents of server_dir without renaming server_dir itself, leaving logs/ and cache/ in place.
     fs::create_dir_all(server_dir).with_context(|| {
         format!(
             "Failed to create server directory '{}'",
             server_dir.display()
         )
     })?;
-    let old_dir = TempDirGuard::new(backup_dir.join(format!(
+    let mut old_dir = TempDirGuard::new(backup_dir.join(format!(
         ".restore-old-{}-{}",
         std::process::id(),
         nanos
     )))?;
 
-    move_dir_contents(server_dir, &old_dir.path)
-        .context("Failed to move existing server files aside during restore")?;
+    let server_entries = list_non_excluded_entries(server_dir)?;
+    let mut moved_to_old: Vec<OsString> = Vec::with_capacity(server_entries.len());
+    for name in server_entries {
+        let src = server_dir.join(&name);
+        let dst = old_dir.path.join(&name);
+        if let Err(err) = mover(&src, &dst) {
+            // Roll back any entries already moved to old_dir.
+            let mut rollback_errs = Vec::new();
+            for prev in moved_to_old.into_iter().rev() {
+                if let Err(rb_err) = mover(&old_dir.path.join(&prev), &server_dir.join(&prev)) {
+                    rollback_errs.push(format!("{}: {rb_err:#}", prev.to_string_lossy()));
+                }
+            }
+            if !rollback_errs.is_empty() {
+                old_dir.disarm();
+                bail!(
+                    "Restore failed moving existing server files aside ({err:#}); \
+                     rollback also failed ({}). Previous files preserved at '{}' (safety backup: {}).",
+                    rollback_errs.join("; "),
+                    old_dir.path.display(),
+                    safety_id.as_deref().unwrap_or("none")
+                );
+            }
+            return Err(err).context("Failed to move existing server files aside during restore");
+        }
+        moved_to_old.push(name);
+    }
 
-    if let Err(err) = move_dir_contents(&staging_dir.path, server_dir) {
-        // Attempt rollback so server_dir isn't left empty.
-        let _ = move_dir_contents(&old_dir.path, server_dir);
-        return Err(err).context("Failed to move restored files into server directory");
+    let staged_entries = list_non_excluded_entries(&staging_dir.path)?;
+    let mut moved_from_staging: Vec<OsString> = Vec::with_capacity(staged_entries.len());
+    for name in staged_entries {
+        let src = staging_dir.path.join(&name);
+        let dst = server_dir.join(&name);
+        if let Err(err) = mover(&src, &dst) {
+            // Roll back: remove partially moved staged entries from server_dir, then restore old entries.
+            let mut rollback_errs = Vec::new();
+            for staged in moved_from_staging.into_iter().rev() {
+                if let Err(rm_err) = remove_path_any(&server_dir.join(&staged)) {
+                    rollback_errs.push(format!("remove {}: {rm_err:#}", staged.to_string_lossy()));
+                }
+            }
+            for prev in moved_to_old.into_iter().rev() {
+                if let Err(rb_err) = mover(&old_dir.path.join(&prev), &server_dir.join(&prev)) {
+                    rollback_errs.push(format!("restore {}: {rb_err:#}", prev.to_string_lossy()));
+                }
+            }
+            if !rollback_errs.is_empty() {
+                old_dir.disarm();
+                bail!(
+                    "Restore failed moving restored files into server directory ({err:#}); \
+                     rollback also failed ({}). Previous files preserved at '{}' (safety backup: {}).",
+                    rollback_errs.join("; "),
+                    old_dir.path.display(),
+                    safety_id.as_deref().unwrap_or("none")
+                );
+            }
+            return Err(err).context("Failed to move restored files into server directory");
+        }
+        moved_from_staging.push(name);
     }
 
     // 4. Clean up staging/old dirs (via Drop) and prune retention now that restore finished.
@@ -819,6 +984,180 @@ mod tests {
         let backups_after = list_backups(&backup_dir).unwrap();
         assert_eq!(backups_after.len(), 1);
         assert_ne!(backups_after[0].id, first.id);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn validate_and_resolve_backup_dir_rejects_overlap_and_handles_sibling() {
+        let root = make_temp_dir("validate-dir");
+        let server_dir = root.join("server");
+
+        // Default sibling backup dir works.
+        let (canon_srv, canon_bkp) = validate_and_resolve_backup_dir(&server_dir, None).unwrap();
+        assert_eq!(canon_bkp, canon_srv.parent().unwrap().join("backups"));
+
+        // backup_dir == server_dir rejected.
+        assert!(validate_and_resolve_backup_dir(&server_dir, Some(&server_dir)).is_err());
+
+        // backup_dir inside server_dir rejected.
+        let nested_bkp = server_dir.join("backups");
+        assert!(validate_and_resolve_backup_dir(&server_dir, Some(&nested_bkp)).is_err());
+
+        // server_dir inside backup_dir rejected.
+        let nested_srv = root.join("all/server");
+        let parent_bkp = root.join("all");
+        assert!(validate_and_resolve_backup_dir(&nested_srv, Some(&parent_bkp)).is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn restore_archive_preserves_logs_and_cache() {
+        let root = make_temp_dir("preserve-logs-cache");
+        let server_dir = root.join("server");
+        let backup_dir = root.join("backups");
+        fs::create_dir_all(server_dir.join("world")).unwrap();
+        fs::create_dir_all(server_dir.join("logs")).unwrap();
+        fs::create_dir_all(server_dir.join("cache")).unwrap();
+        fs::write(server_dir.join("world/level.dat"), b"v1").unwrap();
+        fs::write(server_dir.join("logs/latest.log"), "keep-me-log").unwrap();
+        fs::write(server_dir.join("cache/mojang.jar"), "keep-me-cache").unwrap();
+
+        let first = create_archive(&server_dir, &backup_dir).unwrap();
+        fs::write(server_dir.join("world/level.dat"), b"v2").unwrap();
+
+        restore_archive(&server_dir, &backup_dir, &first.id, 7).unwrap();
+
+        assert_eq!(fs::read(server_dir.join("world/level.dat")).unwrap(), b"v1");
+        assert_eq!(
+            fs::read_to_string(server_dir.join("logs/latest.log")).unwrap(),
+            "keep-me-log"
+        );
+        assert_eq!(
+            fs::read_to_string(server_dir.join("cache/mojang.jar")).unwrap(),
+            "keep-me-cache"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn restore_archive_rolls_back_on_swap_failure_and_keeps_old_dir_on_rollback_failure() {
+        let root = make_temp_dir("restore-rollback");
+        let server_dir = root.join("server");
+        let backup_dir = root.join("backups");
+        fs::create_dir_all(server_dir.join("world")).unwrap();
+        fs::write(server_dir.join("a.txt"), "orig-a").unwrap();
+        fs::write(server_dir.join("b.txt"), "orig-b").unwrap();
+        fs::write(server_dir.join("world/level.dat"), b"orig-world").unwrap();
+
+        let first = create_archive(&server_dir, &backup_dir).unwrap();
+
+        // Mutate live server_dir so we can distinguish live data from restored data.
+        fs::write(server_dir.join("a.txt"), "live-a").unwrap();
+        fs::write(server_dir.join("b.txt"), "live-b").unwrap();
+        fs::write(server_dir.join("world/level.dat"), b"live-world").unwrap();
+
+        // Case 1: Fail on 2nd move in Phase 1 (moving b.txt to old_dir).
+        // Should roll back a.txt to server_dir and leave live data intact.
+        let mut count = 0usize;
+        let err = restore_archive_with_mover(&server_dir, &backup_dir, &first.id, 7, |src, dst| {
+            count += 1;
+            if count == 2 {
+                bail!("injected phase 1 failure");
+            }
+            move_entry(src, dst)
+        })
+        .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("Failed to move existing server files"));
+        assert_eq!(
+            fs::read_to_string(server_dir.join("a.txt")).unwrap(),
+            "live-a"
+        );
+        assert_eq!(
+            fs::read_to_string(server_dir.join("b.txt")).unwrap(),
+            "live-b"
+        );
+        assert_eq!(
+            fs::read(server_dir.join("world/level.dat")).unwrap(),
+            b"live-world"
+        );
+
+        // Case 2: Fail on 2nd move in Phase 2 (moving staged b.txt into server_dir).
+        // Phase 1 moved 3 entries (a.txt, b.txt, world). Phase 2 moves a.txt (4th), fails on b.txt (5th).
+        // Rollback removes staged a.txt and restores live a.txt, b.txt, world.
+        let mut count = 0usize;
+        let err = restore_archive_with_mover(&server_dir, &backup_dir, &first.id, 7, |src, dst| {
+            count += 1;
+            if count == 5 {
+                bail!("injected phase 2 failure");
+            }
+            move_entry(src, dst)
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("Failed to move restored files"));
+        assert_eq!(
+            fs::read_to_string(server_dir.join("a.txt")).unwrap(),
+            "live-a"
+        );
+        assert_eq!(
+            fs::read_to_string(server_dir.join("b.txt")).unwrap(),
+            "live-b"
+        );
+        assert_eq!(
+            fs::read(server_dir.join("world/level.dat")).unwrap(),
+            b"live-world"
+        );
+
+        // Case 3: Fail in Phase 2 AND fail during rollback -> old_dir must be preserved
+        // and error must include old_dir path and safety backup id.
+        let mut count = 0usize;
+        let err = restore_archive_with_mover(&server_dir, &backup_dir, &first.id, 7, |src, dst| {
+            count += 1;
+            if count >= 5 {
+                bail!("injected phase 2 and rollback failure");
+            }
+            move_entry(src, dst)
+        })
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains(".restore-old-"),
+            "missing old_dir path in: {msg}"
+        );
+        assert!(
+            msg.contains("safety backup: portunus-"),
+            "missing safety backup in: {msg}"
+        );
+        let old_dirs: Vec<_> = fs::read_dir(&backup_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".restore-old-"))
+            .collect();
+        assert_eq!(old_dirs.len(), 1);
+        assert_eq!(
+            fs::read_to_string(old_dirs[0].path().join("a.txt")).unwrap(),
+            "live-a"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn create_archive_cancellable_aborts_and_leaves_no_partial_file() {
+        let root = make_temp_dir("cancel");
+        let server_dir = root.join("server");
+        let backup_dir = root.join("backups");
+        fs::create_dir_all(&server_dir).unwrap();
+        fs::write(server_dir.join("world.dat"), b"data").unwrap();
+
+        let cancel = AtomicBool::new(true);
+        let err = create_archive_cancellable(&server_dir, &backup_dir, Some(&cancel)).unwrap_err();
+        assert!(err.to_string().contains("cancelled"));
+        assert!(list_backups(&backup_dir).unwrap().is_empty());
 
         let _ = fs::remove_dir_all(&root);
     }

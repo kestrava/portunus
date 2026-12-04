@@ -108,18 +108,15 @@ async fn main() -> ExitCode {
             backup_keep,
             backup_dir,
         } => {
-            let backup_config = backup::BackupConfig {
-                backup_dir: backup_dir.unwrap_or_else(|| backup::default_backup_dir(&dir)),
-                backup_at: (!no_auto_backup).then_some(backup_at),
-                keep: backup_keep,
-            };
             daemon::run_daemon(
                 &dir,
                 &socket_path,
                 web_port,
                 !no_sleep,
                 idle_minutes,
-                backup_config,
+                backup_dir.as_deref(),
+                (!no_auto_backup).then_some(backup_at),
+                backup_keep,
             )
             .await
         }

@@ -26,9 +26,9 @@ use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::{broadcast, Notify};
 
 use crate::backup::{
-    create_archive, delete_backup, has_changes_since_last_backup, is_catchup_due, list_backups,
-    next_scheduled_run, prune_backups, resolve_backup_path, restore_archive, BackupConfig,
-    BackupInfo,
+    create_archive_cancellable, delete_backup, has_changes_since_last_backup, is_catchup_due,
+    list_backups, next_scheduled_run, prune_backups, resolve_backup_path, restore_archive,
+    validate_and_resolve_backup_dir, BackupConfig, BackupInfo,
 };
 use crate::container::{
     container_name_for_dir, ContainerRuntime, PodmanRuntime, ServerStopSender, SystemCommandRunner,
@@ -238,6 +238,7 @@ pub struct DaemonController {
     sleep_listener: tokio::sync::Mutex<Option<ActiveSleepListener>>,
     backup_config: BackupConfig,
     save_flush_timeout: Duration,
+    backup_cancel: Arc<AtomicBool>,
     shutting_down: AtomicBool,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
     inner: Mutex<DaemonInner>,
@@ -303,6 +304,7 @@ impl DaemonController {
             sleep_listener: tokio::sync::Mutex::new(None),
             backup_config,
             save_flush_timeout,
+            backup_cancel: Arc::new(AtomicBool::new(false)),
             shutting_down: AtomicBool::new(false),
             shutdown_tx,
             inner: Mutex::new(DaemonInner {
@@ -808,6 +810,9 @@ impl DaemonController {
                     if let Some(tracker) = &mut guard.idle_tracker {
                         tracker.reset();
                     }
+                    if guard.backing_up {
+                        self.backup_cancel.store(true, Ordering::SeqCst);
+                    }
                     (
                         true,
                         guard.stop_sender.clone(),
@@ -929,6 +934,7 @@ impl DaemonController {
 
     pub async fn shutdown(self: &Arc<Self>) {
         self.shutting_down.store(true, Ordering::SeqCst);
+        self.backup_cancel.store(true, Ordering::SeqCst);
         self.release_sleep_listener().await;
         let state = {
             let guard = self.inner.lock().expect("daemon state lock poisoned");
@@ -1036,6 +1042,9 @@ impl DaemonController {
     pub fn trigger_backup(self: &Arc<Self>) -> Result<StatusResponse, (StatusCode, String)> {
         let status = {
             let mut guard = self.inner.lock().expect("daemon state lock poisoned");
+            if self.shutting_down.load(Ordering::SeqCst) {
+                return Err((StatusCode::CONFLICT, "Daemon is shutting down.".to_string()));
+            }
             if guard.backing_up {
                 return Err((
                     StatusCode::CONFLICT,
@@ -1054,6 +1063,7 @@ impl DaemonController {
                     format!("Cannot start backup while server is {}.", guard.state),
                 ));
             }
+            self.backup_cancel.store(false, Ordering::SeqCst);
             guard.backing_up = true;
             guard.last_error = None;
             StatusResponse {
@@ -1112,6 +1122,9 @@ impl DaemonController {
     ) -> Result<()> {
         let deadline = tokio::time::Instant::now() + self.save_flush_timeout;
         loop {
+            if self.backup_cancel.load(Ordering::SeqCst) {
+                bail!("Backup cancelled while waiting for 'Saved the game'.");
+            }
             let now = tokio::time::Instant::now();
             if now >= deadline {
                 bail!(
@@ -1128,6 +1141,9 @@ impl DaemonController {
                     );
                 }
                 _ = state_notified => {
+                    if self.backup_cancel.load(Ordering::SeqCst) {
+                        bail!("Backup cancelled while waiting for 'Saved the game'.");
+                    }
                     let guard = self.inner.lock().expect("daemon state lock poisoned");
                     if guard.state == ServerState::Stopped {
                         bail!("Server stopped while waiting for 'Saved the game'.");
@@ -1177,6 +1193,7 @@ impl DaemonController {
     }
 
     async fn perform_backup(&self, is_running: bool, prune: bool) -> Result<BackupInfo> {
+        let cancel = Arc::clone(&self.backup_cancel);
         let info = if is_running {
             {
                 let mut guard = self.inner.lock().expect("daemon state lock poisoned");
@@ -1199,9 +1216,12 @@ impl DaemonController {
 
                 let server_dir = self.dir.clone();
                 let backup_dir = self.backup_config.backup_dir.clone();
-                tokio::task::spawn_blocking(move || create_archive(&server_dir, &backup_dir))
-                    .await
-                    .context("Backup archive task panicked")?
+                let cancel_flag = Arc::clone(&cancel);
+                tokio::task::spawn_blocking(move || {
+                    create_archive_cancellable(&server_dir, &backup_dir, Some(&cancel_flag))
+                })
+                .await
+                .context("Backup archive task panicked")?
             }
             .await;
 
@@ -1216,9 +1236,12 @@ impl DaemonController {
         } else {
             let server_dir = self.dir.clone();
             let backup_dir = self.backup_config.backup_dir.clone();
-            tokio::task::spawn_blocking(move || create_archive(&server_dir, &backup_dir))
-                .await
-                .context("Backup archive task panicked")??
+            let cancel_flag = Arc::clone(&cancel);
+            tokio::task::spawn_blocking(move || {
+                create_archive_cancellable(&server_dir, &backup_dir, Some(&cancel_flag))
+            })
+            .await
+            .context("Backup archive task panicked")??
         };
 
         if prune {
@@ -1244,6 +1267,9 @@ impl DaemonController {
 
         let (need_stop, status) = {
             let mut guard = self.inner.lock().expect("daemon state lock poisoned");
+            if self.shutting_down.load(Ordering::SeqCst) {
+                return Err((StatusCode::CONFLICT, "Daemon is shutting down.".to_string()));
+            }
             if guard.backing_up {
                 return Err((
                     StatusCode::CONFLICT,
@@ -2001,7 +2027,7 @@ pub async fn run_idle_monitor(
 
 impl DaemonController {
     pub async fn run_scheduled_backup_if_needed(self: &Arc<Self>, reason: &str) -> bool {
-        if !self.dir.is_dir() {
+        if self.shutting_down.load(Ordering::SeqCst) || !self.dir.is_dir() {
             return false;
         }
 
@@ -2038,7 +2064,8 @@ impl DaemonController {
 
         {
             let mut guard = self.inner.lock().expect("daemon state lock poisoned");
-            if guard.backing_up
+            if self.shutting_down.load(Ordering::SeqCst)
+                || guard.backing_up
                 || guard.restoring
                 || matches!(guard.state, ServerState::Starting | ServerState::Stopping)
             {
@@ -2049,6 +2076,7 @@ impl DaemonController {
                 self.push_log_line(msg);
                 return false;
             }
+            self.backup_cancel.store(false, Ordering::SeqCst);
             guard.backing_up = true;
             guard.last_error = None;
         }
@@ -2127,21 +2155,30 @@ pub async fn run_backup_scheduler(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_daemon(
     dir: &Path,
     socket_path: &Path,
     web_port: u16,
     sleep: bool,
     idle_minutes: u64,
-    backup_config: BackupConfig,
+    backup_dir: Option<&Path>,
+    backup_at: Option<chrono::NaiveTime>,
+    backup_keep: usize,
 ) -> Result<()> {
+    let (canon_dir, canon_backup_dir) = validate_and_resolve_backup_dir(dir, backup_dir)?;
+    let backup_config = BackupConfig {
+        backup_dir: canon_backup_dir,
+        backup_at,
+        keep: backup_keep,
+    };
     let runtime = Arc::new(PodmanRuntime::new(SystemCommandRunner));
     let preparer = Arc::new(DefaultServerPreparer);
     let sleep_addr =
         sleep.then(|| SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, MINECRAFT_PORT)));
     let idle_timeout = sleep.then(|| Duration::from_secs(idle_minutes * 60));
     let controller = Arc::new(DaemonController::new_with_config(
-        dir.to_path_buf(),
+        canon_dir,
         runtime,
         preparer,
         Duration::from_secs(GRACEFUL_STOP_TIMEOUT_SECS),
@@ -4195,15 +4232,11 @@ mod tests {
         assert_eq!(controller.status().status, ServerState::Running);
 
         // User calls stop while backup is waiting for "Saved the game".
+        // Stop cancels the in-flight backup, sends `save-on`, and then stops promptly.
         controller.stop().unwrap();
-        assert_eq!(controller.status().status, ServerState::Stopping);
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        // Server must still be waiting for `save-on` before stopping.
-        assert_eq!(controller.status().status, ServerState::Stopping);
-
-        // Emit "Saved the game" -> backup finishes, sends `save-on`, and THEN stop proceeds.
-        controller.push_log_line("[12:00:00 INFO]: Saved the game".to_string());
         assert!(controller.wait_until_stopped(Duration::from_secs(2)).await);
+        controller.wait_for_backup_or_restore_idle().await;
+        assert!(crate::backup::list_backups(&backup_dir).unwrap().is_empty());
 
         let cmds = sent_commands.lock().unwrap().clone();
         assert_eq!(cmds, vec!["save-off\n", "save-all flush\n", "save-on\n"]);
@@ -4246,10 +4279,22 @@ mod tests {
         assert!(controller.run_scheduled_backup_if_needed("nightly").await);
         assert_eq!(crate::backup::list_backups(&backup_dir).unwrap().len(), 1);
 
-        // 2. Touching excluded logs/ and cache/ does NOT trigger scheduled backup.
-        std::thread::sleep(Duration::from_millis(20));
+        // 2. Touching excluded logs/ and cache/ (even in the future) does NOT trigger scheduled backup.
+        let future_time = std::time::SystemTime::now() + Duration::from_secs(5);
         fs::write(server_dir.join("logs/latest.log"), "new log").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(server_dir.join("logs/latest.log"))
+            .unwrap()
+            .set_modified(future_time)
+            .unwrap();
         fs::write(server_dir.join("cache/data.bin"), "new cache").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(server_dir.join("cache/data.bin"))
+            .unwrap()
+            .set_modified(future_time)
+            .unwrap();
         assert!(!controller.run_scheduled_backup_if_needed("nightly").await);
         assert_eq!(crate::backup::list_backups(&backup_dir).unwrap().len(), 1);
 
@@ -4258,9 +4303,14 @@ mod tests {
         controller.wait_for_backup_or_restore_idle().await;
         assert_eq!(crate::backup::list_backups(&backup_dir).unwrap().len(), 2);
 
-        // 4. Changing a non-excluded file causes next scheduled run to execute.
-        std::thread::sleep(Duration::from_millis(20));
+        // 4. Changing a non-excluded file after the backup start timestamp causes next scheduled run to execute.
         fs::write(server_dir.join("world.dat"), b"updated").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(server_dir.join("world.dat"))
+            .unwrap()
+            .set_modified(future_time)
+            .unwrap();
         assert!(controller.run_scheduled_backup_if_needed("nightly").await);
         assert_eq!(crate::backup::list_backups(&backup_dir).unwrap().len(), 3);
 
