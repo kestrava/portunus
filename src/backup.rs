@@ -471,6 +471,163 @@ pub fn has_changes_since_last_backup(server_dir: &Path, backup_dir: &Path) -> Re
     dir_has_newer_mtime(server_dir, last_mtime, true)
 }
 
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn new(path: PathBuf) -> Result<Self> {
+        fs::create_dir_all(&path).with_context(|| {
+            format!("Failed to create temporary directory '{}'", path.display())
+        })?;
+        Ok(Self { path })
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn copy_recursive(src: &Path, dst: &Path) -> Result<()> {
+    let meta =
+        fs::symlink_metadata(src).with_context(|| format!("Failed to stat '{}'", src.display()))?;
+    if meta.file_type().is_dir() {
+        fs::create_dir_all(dst)
+            .with_context(|| format!("Failed to create directory '{}'", dst.display()))?;
+        for entry in fs::read_dir(src)
+            .with_context(|| format!("Failed to read directory '{}'", src.display()))?
+        {
+            let entry = entry?;
+            copy_recursive(&entry.path(), &dst.join(entry.file_name()))?;
+        }
+    } else if meta.file_type().is_symlink() {
+        #[cfg(unix)]
+        {
+            let target = fs::read_link(src)
+                .with_context(|| format!("Failed to read symlink '{}'", src.display()))?;
+            std::os::unix::fs::symlink(&target, dst).with_context(|| {
+                format!(
+                    "Failed to create symlink '{}' -> '{}'",
+                    dst.display(),
+                    target.display()
+                )
+            })?;
+        }
+        #[cfg(not(unix))]
+        {
+            fs::copy(src, dst)?;
+        }
+    } else {
+        fs::copy(src, dst).with_context(|| {
+            format!("Failed to copy '{}' to '{}'", src.display(), dst.display())
+        })?;
+    }
+    Ok(())
+}
+
+fn move_entry(src: &Path, dst: &Path) -> Result<()> {
+    match fs::rename(src, dst) {
+        Ok(()) => Ok(()),
+        Err(err) if err.raw_os_error() == Some(18) /* EXDEV */ => {
+            copy_recursive(src, dst)?;
+            let meta = fs::symlink_metadata(src)?;
+            if meta.file_type().is_dir() {
+                fs::remove_dir_all(src)?;
+            } else {
+                fs::remove_file(src)?;
+            }
+            Ok(())
+        }
+        Err(err) => Err(err).with_context(|| {
+            format!("Failed to move '{}' to '{}'", src.display(), dst.display())
+        }),
+    }
+}
+
+fn move_dir_contents(from_dir: &Path, to_dir: &Path) -> Result<()> {
+    fs::create_dir_all(to_dir)
+        .with_context(|| format!("Failed to create directory '{}'", to_dir.display()))?;
+    for entry in fs::read_dir(from_dir)
+        .with_context(|| format!("Failed to read directory '{}'", from_dir.display()))?
+    {
+        let entry = entry?;
+        let src = entry.path();
+        let dst = to_dir.join(entry.file_name());
+        move_entry(&src, &dst)?;
+    }
+    Ok(())
+}
+
+pub fn restore_archive(server_dir: &Path, backup_dir: &Path, id: &str, keep: usize) -> Result<()> {
+    let archive_path = resolve_backup_path(backup_dir, id)?;
+    if !archive_path.is_file() {
+        bail!("Backup '{id}' not found.");
+    }
+
+    ensure_backup_dir(backup_dir)?;
+
+    // 1. Take a safety backup of current server_dir before replacing anything.
+    // Do NOT prune yet so the target archive and safety backup both remain until restore finishes.
+    if server_dir.is_dir() {
+        create_archive(server_dir, backup_dir)
+            .context("Failed to create safety backup before restore")?;
+    }
+
+    // 2. Extract target archive into a staging directory.
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let staging_dir = TempDirGuard::new(backup_dir.join(format!(
+        ".restore-staging-{}-{}",
+        std::process::id(),
+        nanos
+    )))?;
+
+    {
+        let file = File::open(&archive_path)
+            .with_context(|| format!("Failed to open backup '{}'", archive_path.display()))?;
+        let decoder = zstd::Decoder::new(file).with_context(|| {
+            format!("Failed to decode zstd backup '{}'", archive_path.display())
+        })?;
+        let mut archive = tar::Archive::new(decoder);
+        archive
+            .unpack(&staging_dir.path)
+            .with_context(|| format!("Failed to extract backup '{}'", archive_path.display()))?;
+    }
+
+    // 3. Swap contents of server_dir without renaming server_dir itself.
+    fs::create_dir_all(server_dir).with_context(|| {
+        format!(
+            "Failed to create server directory '{}'",
+            server_dir.display()
+        )
+    })?;
+    let old_dir = TempDirGuard::new(backup_dir.join(format!(
+        ".restore-old-{}-{}",
+        std::process::id(),
+        nanos
+    )))?;
+
+    move_dir_contents(server_dir, &old_dir.path)
+        .context("Failed to move existing server files aside during restore")?;
+
+    if let Err(err) = move_dir_contents(&staging_dir.path, server_dir) {
+        // Attempt rollback so server_dir isn't left empty.
+        let _ = move_dir_contents(&old_dir.path, server_dir);
+        return Err(err).context("Failed to move restored files into server directory");
+    }
+
+    // 4. Clean up staging/old dirs (via Drop) and prune retention now that restore finished.
+    drop(old_dir);
+    drop(staging_dir);
+    prune_backups(backup_dir, keep)?;
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -625,6 +782,43 @@ mod tests {
                 "portunus-20261203-040000.tar.zst",
             ]
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn restore_archive_roundtrip_creates_safety_backup_and_prunes_after() {
+        let root = make_temp_dir("restore-roundtrip");
+        let server_dir = root.join("server");
+        let backup_dir = root.join("backups");
+        fs::create_dir_all(server_dir.join("world")).unwrap();
+        fs::write(server_dir.join("world/level.dat"), b"original-world").unwrap();
+        fs::write(server_dir.join("server.properties"), "motd=Original\n").unwrap();
+
+        // Create initial backup (keep = 1).
+        let first = create_archive(&server_dir, &backup_dir).unwrap();
+
+        // Mutate server_dir: add marker file and overwrite level.dat.
+        fs::write(server_dir.join("marker.txt"), "should-be-removed").unwrap();
+        fs::write(server_dir.join("world/level.dat"), b"modified-world").unwrap();
+
+        // Restore with keep = 1: safety backup is created, target backup is NOT pruned
+        // until restore finishes, then retention prunes the oldest (leaving safety backup).
+        restore_archive(&server_dir, &backup_dir, &first.id, 1).unwrap();
+
+        assert!(!server_dir.join("marker.txt").exists());
+        assert_eq!(
+            fs::read(server_dir.join("world/level.dat")).unwrap(),
+            b"original-world"
+        );
+        assert_eq!(
+            fs::read_to_string(server_dir.join("server.properties")).unwrap(),
+            "motd=Original\n"
+        );
+
+        let backups_after = list_backups(&backup_dir).unwrap();
+        assert_eq!(backups_after.len(), 1);
+        assert_ne!(backups_after[0].id, first.id);
 
         let _ = fs::remove_dir_all(&root);
     }

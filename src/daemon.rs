@@ -25,7 +25,8 @@ use tokio::sync::{broadcast, Notify};
 
 use crate::backup::{
     create_archive, default_backup_dir, has_changes_since_last_backup, is_catchup_due,
-    next_scheduled_run, prune_backups, BackupConfig, BackupInfo,
+    next_scheduled_run, prune_backups, resolve_backup_path, restore_archive, BackupConfig,
+    BackupInfo,
 };
 use crate::container::{
     container_name_for_dir, ContainerRuntime, PodmanRuntime, ServerStopSender, SystemCommandRunner,
@@ -1215,6 +1216,113 @@ impl DaemonController {
         }
 
         Ok(info)
+    }
+
+    pub fn trigger_restore(
+        self: &Arc<Self>,
+        id: &str,
+    ) -> Result<StatusResponse, (StatusCode, String)> {
+        let archive_path = resolve_backup_path(&self.backup_config.backup_dir, id)
+            .map_err(|err| (StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+        if !archive_path.is_file() {
+            return Err((StatusCode::NOT_FOUND, format!("Backup '{id}' not found.")));
+        }
+
+        let (need_stop, status) = {
+            let mut guard = self.inner.lock().expect("daemon state lock poisoned");
+            if guard.backing_up {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "A backup is currently in progress.".to_string(),
+                ));
+            }
+            if guard.restoring {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "A backup restore is already in progress.".to_string(),
+                ));
+            }
+            if guard.state == ServerState::Stopping {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "Server is currently stopping; please wait.".to_string(),
+                ));
+            }
+            let need_stop = matches!(guard.state, ServerState::Running | ServerState::Starting);
+            guard.restoring = true;
+            guard.last_error = None;
+            let status = StatusResponse {
+                status: guard.state,
+                sleeping: guard.sleeping,
+                backing_up: false,
+                restoring: true,
+                online_players: None,
+                idle_seconds_remaining: None,
+                last_error: None,
+            };
+            (need_stop, status)
+        };
+        self.backup_notify.notify_waiters();
+
+        if need_stop {
+            let _ = self.stop();
+        }
+
+        let controller = Arc::clone(self);
+        let backup_id = id.to_string();
+        tokio::spawn(async move {
+            controller.run_restore_task(backup_id).await;
+        });
+
+        Ok(status)
+    }
+
+    async fn run_restore_task(self: &Arc<Self>, id: String) {
+        let msg = format!("Restoring backup '{id}'...");
+        println!("{msg}");
+        self.push_log_line(msg);
+
+        let stop_wait = self.graceful_stop_timeout + Duration::from_secs(15);
+        let stopped = self.wait_until_stopped(stop_wait).await;
+
+        let result = if !stopped {
+            Err(anyhow::anyhow!(
+                "Timed out waiting for server to stop before restore."
+            ))
+        } else {
+            let server_dir = self.dir.clone();
+            let backup_dir = self.backup_config.backup_dir.clone();
+            let keep = self.backup_config.keep;
+            let id_clone = id.clone();
+            tokio::task::spawn_blocking(move || {
+                restore_archive(&server_dir, &backup_dir, &id_clone, keep)
+            })
+            .await
+            .context("Restore task panicked")
+            .and_then(|res| res)
+        };
+
+        {
+            let mut guard = self.inner.lock().expect("daemon state lock poisoned");
+            guard.restoring = false;
+            if let Err(ref err) = result {
+                let err_msg = format!("Restore failed: {err:#}");
+                eprintln!("{err_msg}");
+                guard.last_error = Some(err_msg.clone());
+                drop(guard);
+                self.push_log_line(err_msg);
+            } else {
+                let ok_msg = format!("Restored backup '{id}'.");
+                println!("{ok_msg}");
+                drop(guard);
+                self.push_log_line(ok_msg);
+            }
+        }
+        self.backup_notify.notify_waiters();
+
+        if let Err(err) = self.ensure_sleep_listener().await {
+            eprintln!("Failed to ensure sleep listener after restore: {err:#}");
+        }
     }
 }
 
