@@ -411,6 +411,12 @@ impl DaemonController {
             .and_then(|guard| guard.as_ref().map(|active| active.local_addr()))
     }
 
+    #[cfg(test)]
+    pub fn set_restoring_for_test(&self, restoring: bool) {
+        let mut guard = self.inner.lock().expect("daemon state lock poisoned");
+        guard.restoring = restoring;
+    }
+
     pub fn push_log_line(&self, line: String) {
         self.logs.push(line);
     }
