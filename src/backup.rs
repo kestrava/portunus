@@ -1,0 +1,517 @@
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{bail, Context, Result};
+use chrono::{DateTime, Local, NaiveDateTime, TimeZone};
+use serde::{Deserialize, Serialize};
+
+pub const DEFAULT_BACKUP_KEEP: usize = 7;
+pub const DEFAULT_BACKUP_AT: &str = "04:00";
+const BACKUP_PREFIX: &str = "portunus-";
+const BACKUP_SUFFIX: &str = ".tar.zst";
+const EXCLUDED_TOP_LEVEL_DIRS: &[&str] = &["logs", "cache"];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupInfo {
+    pub id: String,
+    pub created_at: String,
+    pub created_at_unix: i64,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct BackupConfig {
+    pub backup_dir: PathBuf,
+    pub backup_at: Option<chrono::NaiveTime>,
+    pub keep: usize,
+}
+
+impl Default for BackupConfig {
+    fn default() -> Self {
+        Self {
+            backup_dir: PathBuf::from("./backups"),
+            backup_at: Some(
+                chrono::NaiveTime::from_hms_opt(4, 0, 0).expect("valid default backup time"),
+            ),
+            keep: DEFAULT_BACKUP_KEEP,
+        }
+    }
+}
+
+pub fn default_backup_dir(server_dir: &Path) -> PathBuf {
+    match server_dir.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join("backups"),
+        _ => PathBuf::from("backups"),
+    }
+}
+
+pub fn ensure_backup_dir(backup_dir: &Path) -> Result<()> {
+    fs::create_dir_all(backup_dir).with_context(|| {
+        format!(
+            "Failed to create backup directory '{}'",
+            backup_dir.display()
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(backup_dir, fs::Permissions::from_mode(0o700)).with_context(|| {
+            format!(
+                "Failed to set permissions 0700 on backup directory '{}'",
+                backup_dir.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+pub fn is_valid_backup_id(id: &str) -> bool {
+    if id.is_empty()
+        || id.contains('/')
+        || id.contains('\\')
+        || id.contains('\0')
+        || id.contains("..")
+    {
+        return false;
+    }
+    let Some(stem) = id
+        .strip_prefix(BACKUP_PREFIX)
+        .and_then(|s| s.strip_suffix(BACKUP_SUFFIX))
+    else {
+        return false;
+    };
+    // Expected: YYYYMMDD-HHMMSS or YYYYMMDD-HHMMSS-N
+    let mut parts = stem.split('-');
+    let Some(date_part) = parts.next() else {
+        return false;
+    };
+    let Some(time_part) = parts.next() else {
+        return false;
+    };
+    if date_part.len() != 8
+        || !date_part.bytes().all(|b| b.is_ascii_digit())
+        || time_part.len() != 6
+        || !time_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return false;
+    }
+    match parts.next() {
+        None => true,
+        Some(suffix) => {
+            !suffix.is_empty()
+                && suffix.bytes().all(|b| b.is_ascii_digit())
+                && parts.next().is_none()
+        }
+    }
+}
+
+pub fn resolve_backup_path(backup_dir: &Path, id: &str) -> Result<PathBuf> {
+    if !is_valid_backup_id(id) {
+        bail!("Invalid backup ID '{id}'.");
+    }
+    Ok(backup_dir.join(id))
+}
+
+fn backup_stem(id: &str) -> &str {
+    id.strip_suffix(BACKUP_SUFFIX).unwrap_or(id)
+}
+
+fn parse_backup_timestamp(id: &str) -> Option<DateTime<Local>> {
+    let stem = id
+        .strip_prefix(BACKUP_PREFIX)
+        .and_then(|s| s.strip_suffix(BACKUP_SUFFIX))?;
+    let datetime_part = stem.get(..15)?; // YYYYMMDD-HHMMSS
+    let naive = NaiveDateTime::parse_from_str(datetime_part, "%Y%m%d-%H%M%S").ok()?;
+    Local
+        .from_local_datetime(&naive)
+        .earliest()
+        .or_else(|| Local.from_local_datetime(&naive).latest())
+}
+
+pub fn generate_backup_filename(backup_dir: &Path, now: DateTime<Local>) -> String {
+    let base = now.format("portunus-%Y%m%d-%H%M%S").to_string();
+    let candidate = format!("{base}{BACKUP_SUFFIX}");
+    if !backup_dir.join(&candidate).exists() {
+        return candidate;
+    }
+    for idx in 1..1000u32 {
+        let suffixed = format!("{base}-{idx}{BACKUP_SUFFIX}");
+        if !backup_dir.join(&suffixed).exists() {
+            return suffixed;
+        }
+    }
+    format!("{base}-{}{BACKUP_SUFFIX}", std::process::id())
+}
+
+struct TempFileGuard {
+    path: PathBuf,
+    persisted: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            persisted: false,
+        }
+    }
+
+    fn persist(mut self) {
+        self.persisted = true;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if !self.persisted {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn append_dir_filtered<W: Write>(
+    builder: &mut tar::Builder<W>,
+    root_dir: &Path,
+    current_dir: &Path,
+    is_root: bool,
+) -> Result<()> {
+    let mut entries: Vec<_> = fs::read_dir(current_dir)
+        .with_context(|| format!("Failed to read directory '{}'", current_dir.display()))?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .with_context(|| format!("Failed to list directory '{}'", current_dir.display()))?;
+    entries.sort_by_key(|e| e.file_name());
+
+    for entry in entries {
+        let name = entry.file_name();
+        if is_root {
+            let name_str = name.to_string_lossy();
+            if EXCLUDED_TOP_LEVEL_DIRS
+                .iter()
+                .any(|excluded| *excluded == name_str)
+            {
+                continue;
+            }
+        }
+        let path = entry.path();
+        let rel = path
+            .strip_prefix(root_dir)
+            .context("Failed to compute relative path in server directory")?;
+        let file_type = entry
+            .file_type()
+            .with_context(|| format!("Failed to inspect '{}'", path.display()))?;
+
+        if file_type.is_dir() {
+            builder.append_dir(rel, &path).with_context(|| {
+                format!("Failed to add directory '{}' to archive", rel.display())
+            })?;
+            append_dir_filtered(builder, root_dir, &path, false)?;
+        } else if file_type.is_file() {
+            builder
+                .append_path_with_name(&path, rel)
+                .with_context(|| format!("Failed to add file '{}' to archive", rel.display()))?;
+        } else if file_type.is_symlink() {
+            builder
+                .append_path_with_name(&path, rel)
+                .with_context(|| format!("Failed to add symlink '{}' to archive", rel.display()))?;
+        }
+    }
+    Ok(())
+}
+
+pub fn create_archive(server_dir: &Path, backup_dir: &Path) -> Result<BackupInfo> {
+    if !server_dir.is_dir() {
+        bail!(
+            "Server directory '{}' does not exist or is not a directory.",
+            server_dir.display()
+        );
+    }
+
+    ensure_backup_dir(backup_dir)?;
+
+    let now = Local::now();
+    let filename = generate_backup_filename(backup_dir, now);
+    let final_path = backup_dir.join(&filename);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let temp_path = backup_dir.join(format!(".tmp-{}-{}.tar.zst", std::process::id(), nanos));
+
+    let temp_guard = TempFileGuard::new(temp_path.clone());
+
+    let file = File::create(&temp_path).with_context(|| {
+        format!(
+            "Failed to create temporary backup file '{}'",
+            temp_path.display()
+        )
+    })?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o600)).with_context(|| {
+            format!(
+                "Failed to set permissions 0600 on backup file '{}'",
+                temp_path.display()
+            )
+        })?;
+    }
+
+    let encoder = zstd::Encoder::new(file, 3).context("Failed to initialize zstd encoder")?;
+    let mut builder = tar::Builder::new(encoder);
+    builder.follow_symlinks(false);
+    append_dir_filtered(&mut builder, server_dir, server_dir, true)?;
+
+    let encoder = builder
+        .into_inner()
+        .context("Failed to finalize tar archive")?;
+    let mut file = encoder
+        .finish()
+        .context("Failed to finalize zstd compression")?;
+    file.flush().context("Failed to flush backup file")?;
+    file.sync_all().context("Failed to sync backup file")?;
+    drop(file);
+
+    fs::rename(&temp_path, &final_path).with_context(|| {
+        format!(
+            "Failed to rename temporary backup '{}' to '{}'",
+            temp_path.display(),
+            final_path.display()
+        )
+    })?;
+    temp_guard.persist();
+
+    let meta = fs::metadata(&final_path)
+        .with_context(|| format!("Failed to stat backup '{}'", final_path.display()))?;
+    let created_dt = parse_backup_timestamp(&filename).unwrap_or(now);
+
+    Ok(BackupInfo {
+        id: filename,
+        created_at: created_dt.to_rfc3339(),
+        created_at_unix: created_dt.timestamp(),
+        size_bytes: meta.len(),
+    })
+}
+
+pub fn list_backups(backup_dir: &Path) -> Result<Vec<BackupInfo>> {
+    if !backup_dir.exists() {
+        return Ok(Vec::new());
+    }
+
+    let mut backups = Vec::new();
+    for entry in fs::read_dir(backup_dir)
+        .with_context(|| format!("Failed to read backup directory '{}'", backup_dir.display()))?
+    {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(id) = name.to_str() else {
+            continue;
+        };
+        if !is_valid_backup_id(id) {
+            continue;
+        }
+        let meta = match entry.metadata() {
+            Ok(m) if m.is_file() => m,
+            _ => continue,
+        };
+        let created_dt = parse_backup_timestamp(id).unwrap_or_else(|| {
+            meta.modified()
+                .map(DateTime::<Local>::from)
+                .unwrap_or_else(|_| Local::now())
+        });
+        backups.push(BackupInfo {
+            id: id.to_string(),
+            created_at: created_dt.to_rfc3339(),
+            created_at_unix: created_dt.timestamp(),
+            size_bytes: meta.len(),
+        });
+    }
+
+    // Sort newest-first by stem so `portunus-YYYYMMDD-HHMMSS-1` sorts after `portunus-YYYYMMDD-HHMMSS`.
+    backups.sort_by(|a, b| backup_stem(&b.id).cmp(backup_stem(&a.id)));
+    Ok(backups)
+}
+
+pub fn prune_backups(backup_dir: &Path, keep: usize) -> Result<Vec<String>> {
+    let keep = keep.max(1);
+    let backups = list_backups(backup_dir)?;
+    let mut deleted = Vec::new();
+    for old in backups.into_iter().skip(keep) {
+        let path = backup_dir.join(&old.id);
+        fs::remove_file(&path)
+            .with_context(|| format!("Failed to remove old backup '{}'", path.display()))?;
+        deleted.push(old.id);
+    }
+    Ok(deleted)
+}
+
+pub fn delete_backup(backup_dir: &Path, id: &str) -> Result<()> {
+    let path = resolve_backup_path(backup_dir, id)?;
+    if !path.is_file() {
+        bail!("Backup '{id}' not found.");
+    }
+    fs::remove_file(&path)
+        .with_context(|| format!("Failed to delete backup '{}'", path.display()))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    fn make_temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "portunus-backup-test-{name}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn default_backup_dir_uses_sibling_backups_directory() {
+        assert_eq!(
+            default_backup_dir(Path::new("/home/user/portunus/server")),
+            PathBuf::from("/home/user/portunus/backups")
+        );
+        assert_eq!(
+            default_backup_dir(Path::new("./server")),
+            PathBuf::from("./backups")
+        );
+        assert_eq!(
+            default_backup_dir(Path::new("server")),
+            PathBuf::from("backups")
+        );
+    }
+
+    #[test]
+    fn validate_backup_id_rejects_traversal_and_invalid_names() {
+        assert!(is_valid_backup_id("portunus-20261204-040000.tar.zst"));
+        assert!(is_valid_backup_id("portunus-20261204-040000-1.tar.zst"));
+        assert!(!is_valid_backup_id("../portunus-20261204-040000.tar.zst"));
+        assert!(!is_valid_backup_id("sub/portunus-20261204-040000.tar.zst"));
+        assert!(!is_valid_backup_id(".tmp-123.tar.zst"));
+        assert!(!is_valid_backup_id("portunus-20261204-040000.tar.gz"));
+        assert!(!is_valid_backup_id("portunus-abcd-040000.tar.zst"));
+    }
+
+    #[test]
+    fn create_archive_excludes_logs_and_cache_and_sets_permissions() {
+        let root = make_temp_dir("archive");
+        let server_dir = root.join("server");
+        let backup_dir = root.join("backups");
+        fs::create_dir_all(server_dir.join("world")).unwrap();
+        fs::create_dir_all(server_dir.join("logs")).unwrap();
+        fs::create_dir_all(server_dir.join("cache")).unwrap();
+        fs::write(server_dir.join("server.properties"), "motd=Hello\n").unwrap();
+        fs::write(server_dir.join("world/level.dat"), b"world-bytes").unwrap();
+        fs::write(server_dir.join("logs/latest.log"), "secret log").unwrap();
+        fs::write(server_dir.join("cache/mojang.jar"), "cached jar").unwrap();
+
+        let info = create_archive(&server_dir, &backup_dir).unwrap();
+        assert!(is_valid_backup_id(&info.id));
+        let archive_path = backup_dir.join(&info.id);
+        assert!(archive_path.is_file());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = fs::metadata(&backup_dir).unwrap().permissions().mode() & 0o777;
+            let file_mode = fs::metadata(&archive_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(file_mode, 0o600);
+        }
+
+        // Inspect tar entries.
+        let file = File::open(&archive_path).unwrap();
+        let decoder = zstd::Decoder::new(file).unwrap();
+        let mut archive = tar::Archive::new(decoder);
+        let mut paths = Vec::new();
+        for entry in archive.entries().unwrap() {
+            let mut entry = entry.unwrap();
+            let path = entry.path().unwrap().to_string_lossy().into_owned();
+            if path == "world/level.dat" {
+                let mut buf = Vec::new();
+                entry.read_to_end(&mut buf).unwrap();
+                assert_eq!(buf, b"world-bytes");
+            }
+            paths.push(path);
+        }
+        assert!(paths.iter().any(|p| p == "server.properties"));
+        assert!(paths.iter().any(|p| p == "world/level.dat"));
+        assert!(!paths.iter().any(|p| p.starts_with("logs")));
+        assert!(!paths.iter().any(|p| p.starts_with("cache")));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn failed_archive_leaves_no_partial_file() {
+        let root = make_temp_dir("failed");
+        let missing_server = root.join("does-not-exist");
+        let backup_dir = root.join("backups");
+
+        assert!(create_archive(&missing_server, &backup_dir).is_err());
+        assert!(list_backups(&backup_dir).unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prune_backups_keeps_newest_n_and_deletes_oldest() {
+        let root = make_temp_dir("retention");
+        let backup_dir = root.join("backups");
+        fs::create_dir_all(&backup_dir).unwrap();
+
+        let names = [
+            "portunus-20261201-040000.tar.zst",
+            "portunus-20261202-040000.tar.zst",
+            "portunus-20261203-040000.tar.zst",
+            "portunus-20261204-040000.tar.zst",
+            "portunus-20261204-040000-1.tar.zst",
+        ];
+        for name in names {
+            fs::write(backup_dir.join(name), b"dummy").unwrap();
+        }
+        // Also create a temp file to ensure it's ignored.
+        fs::write(backup_dir.join(".tmp-123.tar.zst"), b"temp").unwrap();
+
+        let listed = list_backups(&backup_dir).unwrap();
+        assert_eq!(listed.len(), 5);
+        assert_eq!(listed[0].id, "portunus-20261204-040000-1.tar.zst");
+        assert_eq!(listed[4].id, "portunus-20261201-040000.tar.zst");
+
+        let deleted = prune_backups(&backup_dir, 3).unwrap();
+        assert_eq!(
+            deleted,
+            vec![
+                "portunus-20261202-040000.tar.zst",
+                "portunus-20261201-040000.tar.zst",
+            ]
+        );
+
+        let remaining: Vec<String> = list_backups(&backup_dir)
+            .unwrap()
+            .into_iter()
+            .map(|b| b.id)
+            .collect();
+        assert_eq!(
+            remaining,
+            vec![
+                "portunus-20261204-040000-1.tar.zst",
+                "portunus-20261204-040000.tar.zst",
+                "portunus-20261203-040000.tar.zst",
+            ]
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}
