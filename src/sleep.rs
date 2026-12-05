@@ -1,4 +1,4 @@
-use std::fs;
+use std::ffi::OsStr;
 use std::future::Future;
 use std::io::ErrorKind;
 use std::net::SocketAddr;
@@ -14,6 +14,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
 use crate::daemon::{DaemonController, ServerState};
+use crate::safe_fs::{is_not_found_error, DirFd, MAX_CONFIG_FILE_BYTES};
 
 pub const MAX_PACKET_SIZE: usize = 4096;
 pub const MAX_STATUS_RESPONSE_SIZE: usize = 256 * 1024;
@@ -297,9 +298,31 @@ async fn read_packet_with_timeout<R: AsyncRead + Unpin>(
 }
 
 pub fn read_max_players(dir: &Path) -> u32 {
-    let path = dir.join("server.properties");
-    let Ok(contents) = fs::read_to_string(path) else {
-        return DEFAULT_MAX_PLAYERS;
+    let dir_fd = match DirFd::open(dir) {
+        Ok(fd) => fd,
+        Err(err) => {
+            if !is_not_found_error(&err) {
+                eprintln!(
+                    "Warning: failed to inspect server directory '{}': {err:#}",
+                    dir.display()
+                );
+            }
+            return DEFAULT_MAX_PLAYERS;
+        }
+    };
+
+    let contents = match dir_fd
+        .read_regular_to_string_capped(OsStr::new("server.properties"), MAX_CONFIG_FILE_BYTES)
+    {
+        Ok(Some(contents)) => contents,
+        Ok(None) => return DEFAULT_MAX_PLAYERS,
+        Err(err) => {
+            eprintln!(
+                "Warning: ignoring server.properties in '{}': {err:#}",
+                dir.display()
+            );
+            return DEFAULT_MAX_PLAYERS;
+        }
     };
 
     for raw_line in contents.lines() {
@@ -405,7 +428,7 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
             } else {
                 SLEEPING_MOTD
             };
-            let max_players = read_max_players(controller.dir());
+            let max_players = controller.max_players().await;
             let response = build_status_response(handshake.protocol_version, max_players, motd);
             stream.write_all(&response).await?;
             stream.flush().await?;
@@ -559,6 +582,7 @@ async fn handle_tcp_client(stream: TcpStream, controller: Arc<DaemonController>)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
 
@@ -1068,6 +1092,144 @@ mod tests {
         assert!(controller.start(None).is_err());
 
         controller.set_restoring_for_test(false);
+        controller.shutdown().await;
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn read_max_players_does_not_follow_symlink() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "portunus-props-symlink-{}-{nanos}",
+            std::process::id()
+        ));
+        let server_dir = root.join("server");
+        let outside = root.join("outside.properties");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&server_dir).unwrap();
+        fs::write(&outside, "max-players=99\n").unwrap();
+        std::os::unix::fs::symlink(&outside, server_dir.join("server.properties")).unwrap();
+
+        assert_eq!(read_max_players(&server_dir), DEFAULT_MAX_PLAYERS);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_max_players_caps_oversized_file() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("portunus-props-big-{}-{nanos}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let mut content = b"max-players=55\n".to_vec();
+        content.resize(MAX_CONFIG_FILE_BYTES + 1024, b'a');
+        fs::write(root.join("server.properties"), content).unwrap();
+        assert_eq!(read_max_players(&root), DEFAULT_MAX_PLAYERS);
+
+        let _ = fs::remove_file(root.join("server.properties"));
+        if Path::new("/dev/zero").exists() {
+            std::os::unix::fs::symlink("/dev/zero", root.join("server.properties")).unwrap();
+            assert_eq!(read_max_players(&root), DEFAULT_MAX_PLAYERS);
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_max_players_does_not_hang_on_fifo() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "portunus-props-fifo-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let dir_fd = DirFd::open(&root).unwrap();
+        rustix::fs::mkfifoat(
+            dir_fd.as_borrowed_fd(),
+            "server.properties",
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        )
+        .unwrap();
+        drop(dir_fd);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let root_clone = root.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(read_max_players(&root_clone));
+        });
+
+        let val = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("read_max_players hung on FIFO");
+        assert_eq!(val, DEFAULT_MAX_PLAYERS);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn sleep_listener_status_ping_stays_responsive_with_fifo_properties() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!(
+            "portunus-sleep-fifo-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let dir_fd = DirFd::open(&tmp).unwrap();
+        rustix::fs::mkfifoat(
+            dir_fd.as_borrowed_fd(),
+            "server.properties",
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        )
+        .unwrap();
+        drop(dir_fd);
+
+        let spawned = Arc::new(AtomicBool::new(false));
+        let runner = SleepTestRunner {
+            spawned,
+            spawn_notify: Arc::new(Notify::new()),
+            exit_notify: Arc::new(Notify::new()),
+        };
+
+        let controller = Arc::new(DaemonController::new_with_sleep(
+            tmp.clone(),
+            Arc::new(PodmanRuntime::new(runner)),
+            Arc::new(SleepTestPreparer {
+                gate: Arc::new(Mutex::new(None)),
+            }),
+            Duration::from_secs(5),
+            Some("127.0.0.1:0".parse().unwrap()),
+            None,
+        ));
+
+        tokio::time::timeout(Duration::from_secs(2), controller.ensure_sleep_listener())
+            .await
+            .expect("ensure_sleep_listener timed out on FIFO")
+            .unwrap();
+
+        let addr = controller.sleep_local_addr().unwrap();
+        let (json, _) = tokio::time::timeout(Duration::from_secs(2), send_status_ping(addr, 769))
+            .await
+            .expect("status ping timed out on FIFO");
+        assert_eq!(json["players"]["max"], DEFAULT_MAX_PLAYERS);
+
         controller.shutdown().await;
         let _ = fs::remove_dir_all(&tmp);
     }

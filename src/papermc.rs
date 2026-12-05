@@ -1,5 +1,6 @@
 use std::collections::HashMap;
-use std::fs::{self, File};
+use std::ffi::OsStr;
+use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
@@ -7,9 +8,12 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use reqwest::blocking::Client;
 use reqwest::Url;
+use rustix::fs::Mode;
 use serde::Deserialize;
 use serde_json::Map;
 use sha2::{Digest, Sha256};
+
+use crate::safe_fs::{DirFd, DirTempFileGuard};
 
 const DEFAULT_BASE_URL: &str = "https://fill.papermc.io/v3";
 const ALLOWED_DOWNLOAD_HOSTS: &[&str] =
@@ -267,10 +271,17 @@ impl PaperClient {
             );
         }
 
+        let dir_fd = DirFd::open(dest_dir)?;
+        let jar_os = OsStr::new(&build.jar_name);
         let final_path = dest_dir.join(&build.jar_name);
 
-        if final_path.exists() {
-            if verify_sha256(&final_path, &build.sha256)? {
+        if let Some(mut existing_file) = dir_fd
+            .open_regular_read(jar_os)
+            .with_context(|| format!("Failed to inspect existing '{}'", final_path.display()))?
+        {
+            if verify_sha256_file(&mut existing_file, &build.sha256)
+                .with_context(|| format!("Failed to verify '{}'", final_path.display()))?
+            {
                 println!(
                     "Using existing Paper {} (build {}) at {}",
                     build.mc_version,
@@ -316,72 +327,74 @@ impl PaperClient {
             }
         }
 
-        let part_path = dest_dir.join(format!("{}.part", build.jar_name));
-        let limit = build.size.min(MAX_PAPER_JAR_BYTES);
-        let download_result = (|| -> Result<()> {
-            let mut file = File::create(&part_path)
-                .with_context(|| format!("Failed to create {}", part_path.display()))?;
-            let mut hasher = Sha256::new();
-            let mut buf = [0u8; 64 * 1024];
-            let mut total_read: u64 = 0;
-
-            loop {
-                let remaining_with_probe = (limit - total_read).saturating_add(1);
-                let to_read = (buf.len() as u64).min(remaining_with_probe) as usize;
-                let n = resp
-                    .read(&mut buf[..to_read])
-                    .context("Failed while reading Paper JAR download stream")?;
-                if n == 0 {
-                    break;
-                }
-                if total_read + (n as u64) > limit {
-                    bail!(
-                        "Downloaded Paper JAR exceeds declared size of {} bytes (max {} bytes)",
-                        build.size,
-                        MAX_PAPER_JAR_BYTES
-                    );
-                }
-                total_read += n as u64;
-                file.write_all(&buf[..n])
-                    .with_context(|| format!("Failed to write to {}", part_path.display()))?;
-                hasher.update(&buf[..n]);
-            }
-            file.flush()?;
-
-            if total_read != build.size {
-                bail!(
-                    "Downloaded Paper JAR size mismatch (expected {} bytes, got {} bytes)",
-                    build.size,
-                    total_read
-                );
-            }
-
-            let actual_hash = hex::encode(hasher.finalize());
-            if !actual_hash.eq_ignore_ascii_case(&build.sha256) {
-                bail!(
-                    "Downloaded Paper JAR checksum mismatch (expected {}, got {})",
-                    build.sha256,
-                    actual_hash
-                );
-            }
-            Ok(())
-        })();
-
-        if let Err(err) = download_result {
-            let _ = fs::remove_file(&part_path);
-            return Err(err);
-        }
-
-        if let Err(err) = fs::rename(&part_path, &final_path) {
-            let _ = fs::remove_file(&part_path);
-            return Err(err).with_context(|| {
+        let part_prefix = format!(".{}.part-", build.jar_name);
+        let part_mode = Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::ROTH;
+        let (part_name, mut file) = dir_fd
+            .create_unique_temp(&part_prefix, "", part_mode)
+            .with_context(|| {
                 format!(
-                    "Failed to move {} to {}",
-                    part_path.display(),
-                    final_path.display()
+                    "Failed to create temporary JAR file in '{}'",
+                    dest_dir.display()
                 )
-            });
+            })?;
+        let part_display = dest_dir.join(&part_name);
+        let temp_guard = DirTempFileGuard::new(&dir_fd, part_name.clone());
+        let limit = build.size.min(MAX_PAPER_JAR_BYTES);
+
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut total_read: u64 = 0;
+
+        loop {
+            let remaining_with_probe = (limit - total_read).saturating_add(1);
+            let to_read = (buf.len() as u64).min(remaining_with_probe) as usize;
+            let n = resp
+                .read(&mut buf[..to_read])
+                .context("Failed while reading Paper JAR download stream")?;
+            if n == 0 {
+                break;
+            }
+            if total_read + (n as u64) > limit {
+                bail!(
+                    "Downloaded Paper JAR exceeds declared size of {} bytes (max {} bytes)",
+                    build.size,
+                    MAX_PAPER_JAR_BYTES
+                );
+            }
+            total_read += n as u64;
+            file.write_all(&buf[..n])
+                .with_context(|| format!("Failed to write to {}", part_display.display()))?;
+            hasher.update(&buf[..n]);
         }
+        file.flush()?;
+        drop(file);
+
+        if total_read != build.size {
+            bail!(
+                "Downloaded Paper JAR size mismatch (expected {} bytes, got {} bytes)",
+                build.size,
+                total_read
+            );
+        }
+
+        let actual_hash = hex::encode(hasher.finalize());
+        if !actual_hash.eq_ignore_ascii_case(&build.sha256) {
+            bail!(
+                "Downloaded Paper JAR checksum mismatch (expected {}, got {})",
+                build.sha256,
+                actual_hash
+            );
+        }
+
+        dir_fd.ensure_regular_or_absent(jar_os)?;
+        dir_fd.rename_child(&part_name, jar_os).with_context(|| {
+            format!(
+                "Failed to move {} to {}",
+                part_display.display(),
+                final_path.display()
+            )
+        })?;
+        temp_guard.persist();
 
         println!("Saved Paper JAR to {}", final_path.display());
         Ok(final_path)
@@ -449,15 +462,18 @@ fn is_allowed_download_url(url: &Url, test_http_origin: Option<&(String, u16)>) 
     }
 }
 
-fn verify_sha256(path: &Path, expected: &str) -> Result<bool> {
-    let mut file =
-        File::open(path).with_context(|| format!("Failed to open {}", path.display()))?;
+fn verify_sha256_file(file: &mut File, expected: &str) -> Result<bool> {
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
     loop {
         let n = file.read(&mut buf)?;
         if n == 0 {
             break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > MAX_PAPER_JAR_BYTES {
+            return Ok(false);
         }
         hasher.update(&buf[..n]);
     }
@@ -468,6 +484,7 @@ fn verify_sha256(path: &Path, expected: &str) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
     use std::thread;
@@ -638,6 +655,7 @@ mod tests {
         assert!(err.to_string().contains("checksum mismatch"));
         assert!(!tmp.join("paper-26.3-270.jar").exists());
         assert!(!tmp.join("paper-26.3-270.jar.part").exists());
+        assert_eq!(fs::read_dir(&tmp).unwrap().count(), 0);
 
         let _ = fs::remove_dir_all(&tmp);
     }
@@ -776,6 +794,7 @@ mod tests {
         );
         assert!(!tmp.join("paper-1.21.4-123.jar").exists());
         assert!(!tmp.join("paper-1.21.4-123.jar.part").exists());
+        assert_eq!(fs::read_dir(&tmp).unwrap().count(), 0);
 
         let _ = fs::remove_dir_all(&tmp);
     }
@@ -820,7 +839,157 @@ mod tests {
         );
         assert!(!tmp.join("paper-1.21.4-123.jar").exists());
         assert!(!tmp.join("paper-1.21.4-123.jar.part").exists());
+        assert_eq!(fs::read_dir(&tmp).unwrap().count(), 0);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn download_jar_does_not_follow_symlink_at_jar_name() {
+        let jar_bytes = b"fake-paper-jar-content".to_vec();
+        let expected_hash = hex::encode(Sha256::digest(&jar_bytes));
+        let base_url = spawn_mock_server(vec![(
+            "/paper.jar",
+            "application/java-archive",
+            jar_bytes.clone(),
+        )]);
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "portunus-jar-symlink-{}-{nanos}",
+            std::process::id()
+        ));
+        let dest_dir = root.join("server");
+        let outside = root.join("outside.txt");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&dest_dir).unwrap();
+        fs::write(&outside, &jar_bytes).unwrap();
+        std::os::unix::fs::symlink(&outside, dest_dir.join("paper-26.3-270.jar")).unwrap();
+
+        let client = PaperClient::with_base_url(&base_url).unwrap();
+        let build = PaperBuild {
+            mc_version: "26.3".to_string(),
+            build_id: 270,
+            jar_name: "paper-26.3-270.jar".to_string(),
+            download_url: format!("{base_url}/paper.jar"),
+            sha256: expected_hash,
+            size: jar_bytes.len() as u64,
+            min_java_version: Some(25),
+        };
+
+        let err = client.download_jar(&build, &dest_dir).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("non-regular"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(fs::read(&outside).unwrap(), jar_bytes);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn download_jar_does_not_follow_symlink_at_part_name() {
+        let jar_bytes = b"fake-paper-jar-content".to_vec();
+        let expected_hash = hex::encode(Sha256::digest(&jar_bytes));
+        let base_url = spawn_mock_server(vec![(
+            "/paper.jar",
+            "application/java-archive",
+            jar_bytes.clone(),
+        )]);
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "portunus-part-symlink-{}-{nanos}",
+            std::process::id()
+        ));
+        let dest_dir = root.join("server");
+        let outside = root.join("outside.txt");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&dest_dir).unwrap();
+        fs::write(&outside, b"do-not-truncate").unwrap();
+        std::os::unix::fs::symlink(&outside, dest_dir.join("paper-26.3-270.jar.part")).unwrap();
+
+        let client = PaperClient::with_base_url(&base_url).unwrap();
+        let build = PaperBuild {
+            mc_version: "26.3".to_string(),
+            build_id: 270,
+            jar_name: "paper-26.3-270.jar".to_string(),
+            download_url: format!("{base_url}/paper.jar"),
+            sha256: expected_hash,
+            size: jar_bytes.len() as u64,
+            min_java_version: Some(25),
+        };
+
+        let saved = client.download_jar(&build, &dest_dir).unwrap();
+        assert_eq!(fs::read(&saved).unwrap(), jar_bytes);
+        assert_eq!(fs::read(&outside).unwrap(), b"do-not-truncate");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn download_jar_does_not_hang_on_fifo_at_jar_or_part() {
+        let jar_bytes = b"fake-paper-jar-content".to_vec();
+        let expected_hash = hex::encode(Sha256::digest(&jar_bytes));
+        let base_url = spawn_mock_server(vec![(
+            "/paper.jar",
+            "application/java-archive",
+            jar_bytes.clone(),
+        )]);
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("portunus-jar-fifo-{}-{nanos}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let dir_fd = DirFd::open(&root).unwrap();
+        rustix::fs::mkfifoat(
+            dir_fd.as_borrowed_fd(),
+            "paper-26.3-270.jar",
+            Mode::RUSR | Mode::WUSR,
+        )
+        .unwrap();
+        rustix::fs::mkfifoat(
+            dir_fd.as_borrowed_fd(),
+            "paper-26.3-270.jar.part",
+            Mode::RUSR | Mode::WUSR,
+        )
+        .unwrap();
+        drop(dir_fd);
+
+        let build = PaperBuild {
+            mc_version: "26.3".to_string(),
+            build_id: 270,
+            jar_name: "paper-26.3-270.jar".to_string(),
+            download_url: format!("{base_url}/paper.jar"),
+            sha256: expected_hash,
+            size: jar_bytes.len() as u64,
+            min_java_version: Some(25),
+        };
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let root_clone = root.clone();
+        let base_clone = base_url.clone();
+        thread::spawn(move || {
+            let client = PaperClient::with_base_url(&base_clone).unwrap();
+            let _ = tx.send(client.download_jar(&build, &root_clone));
+        });
+
+        let res = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("download_jar hung on FIFO");
+        assert!(res.is_err());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
