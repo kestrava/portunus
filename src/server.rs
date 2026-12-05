@@ -1,13 +1,17 @@
+use std::ffi::OsStr;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
+use rustix::fs::Mode;
 
 use crate::container::{
     canonicalize_dir, container_name_for_dir, ContainerRunConfig, ContainerRuntime,
     DEFAULT_JAVA_IMAGE, MINECRAFT_PORT,
 };
 use crate::papermc::PaperClient;
+use crate::safe_fs::{DirFd, DirTempFileGuard, MAX_CONFIG_FILE_BYTES};
 
 pub const GRACEFUL_STOP_TIMEOUT_SECS: u64 = 60;
 pub const DEFAULT_MIN_JAVA_VERSION: u32 = 25;
@@ -49,18 +53,44 @@ pub fn ensure_server_dir_and_eula(dir: &Path) -> Result<()> {
     fs::create_dir_all(dir)
         .with_context(|| format!("Failed to create server directory '{}'", dir.display()))?;
 
+    let dir_fd = DirFd::open(dir)?;
+    let eula_name = OsStr::new("eula.txt");
     let eula_path = dir.join("eula.txt");
-    let already_accepted = if eula_path.exists() {
-        let content = fs::read_to_string(&eula_path)
-            .with_context(|| format!("Failed to read '{}'", eula_path.display()))?;
-        content.lines().any(|line| line.trim() == "eula=true")
-    } else {
-        false
+
+    let already_accepted = match dir_fd
+        .read_regular_to_string_capped(eula_name, MAX_CONFIG_FILE_BYTES)
+        .with_context(|| format!("Failed to inspect '{}'", eula_path.display()))?
+    {
+        Some(content) => content.lines().any(|line| line.trim() == "eula=true"),
+        None => false,
     };
 
     if !already_accepted {
-        fs::write(&eula_path, "# Accepted via Portunus\neula=true\n")
+        let mode = Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::ROTH;
+        let (tmp_name, mut file) = dir_fd
+            .create_unique_temp(".eula.txt.tmp-", "", mode)
+            .with_context(|| {
+                format!(
+                    "Failed to create temporary EULA file in '{}'",
+                    dir.display()
+                )
+            })?;
+        let guard = DirTempFileGuard::new(&dir_fd, tmp_name.clone());
+
+        file.write_all(b"# Accepted via Portunus\neula=true\n")
             .with_context(|| format!("Failed to write '{}'", eula_path.display()))?;
+        file.flush()
+            .with_context(|| format!("Failed to flush '{}'", eula_path.display()))?;
+        drop(file);
+
+        dir_fd.ensure_regular_or_absent(eula_name)?;
+        dir_fd.rename_child(&tmp_name, eula_name).with_context(|| {
+            format!(
+                "Failed to move accepted EULA into '{}'",
+                eula_path.display()
+            )
+        })?;
+        guard.persist();
         println!("Accepted Minecraft EULA in {}", eula_path.display());
     }
 
@@ -145,6 +175,86 @@ mod tests {
         assert!(eula.lines().any(|l| l.trim() == "eula=true"));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ensure_eula_does_not_follow_symlink() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "portunus-eula-symlink-{}-{nanos}",
+            std::process::id()
+        ));
+        let server_dir = root.join("server");
+        let outside = root.join("outside.txt");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&server_dir).unwrap();
+        fs::write(&outside, "untouched-host-content\n").unwrap();
+        std::os::unix::fs::symlink(&outside, server_dir.join("eula.txt")).unwrap();
+
+        let err = ensure_server_dir_and_eula(&server_dir).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("non-regular"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(
+            fs::read_to_string(&outside).unwrap(),
+            "untouched-host-content\n"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ensure_eula_rejects_fifo_without_hanging() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("portunus-eula-fifo-{}-{nanos}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let dir_fd = DirFd::open(&root).unwrap();
+        rustix::fs::mkfifoat(dir_fd.as_borrowed_fd(), "eula.txt", Mode::RUSR | Mode::WUSR).unwrap();
+        drop(dir_fd);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let root_clone = root.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(ensure_server_dir_and_eula(&root_clone));
+        });
+
+        let res = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("ensure_server_dir_and_eula hung on FIFO");
+        assert!(res.is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ensure_eula_rejects_oversized_file() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("portunus-eula-big-{}-{nanos}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("eula.txt"), vec![b'a'; MAX_CONFIG_FILE_BYTES + 1]).unwrap();
+
+        let err = ensure_server_dir_and_eula(&root).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("exceeds maximum allowed size"),
+            "unexpected error: {err:#}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

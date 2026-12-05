@@ -3,6 +3,7 @@ mod client;
 mod container;
 mod daemon;
 mod papermc;
+mod safe_fs;
 mod server;
 mod sleep;
 

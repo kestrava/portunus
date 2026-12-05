@@ -6,7 +6,7 @@ use std::io::{BufRead, BufReader, Read};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -48,6 +48,7 @@ pub const CONSOLE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const IDLE_POLL_INTERVAL: Duration = Duration::from_secs(30);
 pub const SAVE_FLUSH_TIMEOUT: Duration = Duration::from_secs(60);
 pub const READY_WAIT_TIMEOUT: Duration = Duration::from_secs(300);
+const MAX_PLAYERS_UNSET: u64 = u64::MAX;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -243,6 +244,7 @@ pub struct DaemonController {
     ready_wait_timeout: Duration,
     backup_cancel: Arc<AtomicBool>,
     shutting_down: AtomicBool,
+    cached_max_players: AtomicU64,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
     inner: Mutex<DaemonInner>,
     state_notify: Arc<Notify>,
@@ -310,6 +312,7 @@ impl DaemonController {
             ready_wait_timeout: READY_WAIT_TIMEOUT,
             backup_cancel: Arc::new(AtomicBool::new(false)),
             shutting_down: AtomicBool::new(false),
+            cached_max_players: AtomicU64::new(MAX_PLAYERS_UNSET),
             shutdown_tx,
             inner: Mutex::new(DaemonInner {
                 state: ServerState::Stopped,
@@ -337,8 +340,24 @@ impl DaemonController {
         self.shutdown_tx.subscribe()
     }
 
-    pub fn dir(&self) -> &Path {
-        &self.dir
+    // Refreshed when the sleep listener is bound and after restore, so edits
+    // to server.properties while sleeping take effect on the next wake/stop cycle.
+    pub async fn refresh_max_players(&self) -> u32 {
+        let dir = self.dir.clone();
+        let val = tokio::task::spawn_blocking(move || crate::sleep::read_max_players(&dir))
+            .await
+            .unwrap_or(crate::sleep::DEFAULT_MAX_PLAYERS);
+        self.cached_max_players
+            .store(u64::from(val), Ordering::Relaxed);
+        val
+    }
+
+    pub async fn max_players(&self) -> u32 {
+        let cached = self.cached_max_players.load(Ordering::Relaxed);
+        if cached != MAX_PLAYERS_UNSET {
+            return cached as u32;
+        }
+        self.refresh_max_players().await
     }
 
     pub async fn cleanup_leftover_container(self: &Arc<Self>) {
@@ -389,6 +408,8 @@ impl DaemonController {
                 return Ok(());
             }
         }
+
+        self.refresh_max_players().await;
 
         let listener = bind_sleep_listener_with_retry(addr, 10, Duration::from_millis(200)).await?;
         let active = spawn_sleep_listener(listener, Arc::clone(self))?;
@@ -1483,6 +1504,7 @@ impl DaemonController {
             }
         }
         self.backup_notify.notify_waiters();
+        self.refresh_max_players().await;
 
         if let Err(err) = self.ensure_sleep_listener().await {
             eprintln!("Failed to ensure sleep listener after restore: {err:#}");
