@@ -1206,10 +1206,15 @@ impl DaemonController {
         }
     }
 
+    fn strip_system_chat_prefix(msg: &str) -> &str {
+        msg.strip_prefix("System chat: ").unwrap_or(msg)
+    }
+
     fn is_command_failure_line(line: &str) -> bool {
         let Some((_level, msg)) = Self::parse_paper_log_line(line) else {
             return false;
         };
+        let msg = Self::strip_system_chat_prefix(msg);
         let is_cmd_error = msg.starts_with("Command exception")
             || msg.starts_with("An unexpected error occurred while trying to execute that command");
         is_cmd_error && (msg.contains("save-off") || msg.contains("save-all"))
@@ -1218,7 +1223,7 @@ impl DaemonController {
     fn is_saved_the_game_line(line: &str) -> bool {
         matches!(
             Self::parse_paper_log_line(line),
-            Some(("INFO", msg)) if msg.trim_end() == "Saved the game"
+            Some(("INFO", msg)) if Self::strip_system_chat_prefix(msg).trim_end() == "Saved the game"
         )
     }
 
@@ -4938,25 +4943,49 @@ mod tests {
         assert!(DaemonController::is_saved_the_game_line(
             "[12:00:00 INFO]: Saved the game"
         ));
+        assert!(DaemonController::is_saved_the_game_line(
+            "[12:06:45 INFO]: System chat: Saved the game"
+        ));
         assert!(!DaemonController::is_saved_the_game_line(
             "[12:00:00 INFO]: <Player> Saved the game"
         ));
+        assert!(!DaemonController::is_saved_the_game_line(
+            "[12:00:00 INFO]: <Player> System chat: Saved the game"
+        ));
+        assert!(!DaemonController::is_saved_the_game_line(
+            "prefix [12:00:00 INFO]: Saved the game"
+        ));
         assert!(!DaemonController::is_saved_the_game_line("Saved the game"));
+        assert!(!DaemonController::is_saved_the_game_line(
+            "System chat: Saved the game"
+        ));
 
         assert!(DaemonController::is_command_failure_line(
             "[18:09:01 ERROR]: Command exception: /save-all flush"
         ));
         assert!(DaemonController::is_command_failure_line(
+            "[18:09:01 ERROR]: System chat: Command exception: /save-all flush"
+        ));
+        assert!(DaemonController::is_command_failure_line(
             "[18:09:01 ERROR]: An unexpected error occurred while trying to execute that command: save-off"
+        ));
+        assert!(DaemonController::is_command_failure_line(
+            "[18:09:01 ERROR]: System chat: An unexpected error occurred while trying to execute that command: save-off"
         ));
         assert!(!DaemonController::is_command_failure_line(
             "[18:09:01 ERROR]: Command exception: /tp Steve Alex"
+        ));
+        assert!(!DaemonController::is_command_failure_line(
+            "[18:09:01 ERROR]: System chat: Command exception: /tp Steve Alex"
         ));
         assert!(!DaemonController::is_command_failure_line(
             "[18:09:01 ERROR]: An unexpected error occurred while trying to execute that command"
         ));
         assert!(!DaemonController::is_command_failure_line(
             "[18:09:01 INFO]: <Player> Command exception: /save-all flush"
+        ));
+        assert!(!DaemonController::is_command_failure_line(
+            "[18:09:01 INFO]: <Player> System chat: Command exception: /save-all flush"
         ));
         assert!(!DaemonController::is_command_failure_line(
             "Command exception: /save-all flush"
@@ -5024,7 +5053,7 @@ mod tests {
             assert!(guard.ready, "genuine Done ( line should mark server ready");
         }
 
-        // During backup, an unrelated Command exception and a fake Saved the game must not abort or complete early,
+        // During backup, an unrelated Command exception and fake Saved the game lines must not abort or complete early,
         // while a genuine Saved the game completes the backup.
         let ctrl_for_log = Arc::clone(&controller);
         let cmds_for_log = Arc::clone(&sent_commands);
@@ -5044,6 +5073,9 @@ mod tests {
                     );
                     ctrl_for_log
                         .push_log_line("[12:00:01 INFO]: <Player> Saved the game".to_string());
+                    ctrl_for_log.push_log_line(
+                        "[12:00:01 INFO]: <Player> System chat: Saved the game".to_string(),
+                    );
                     tokio::time::sleep(Duration::from_millis(20)).await;
                     ctrl_for_log.push_log_line("[12:00:02 INFO]: Saved the game".to_string());
                     break;
@@ -5068,6 +5100,99 @@ mod tests {
             status.last_error
         );
         assert_eq!(crate::backup::list_backups(&backup_dir).unwrap().len(), 1);
+
+        controller.stop().unwrap();
+        assert!(controller.wait_until_stopped(Duration::from_secs(2)).await);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn backup_completes_on_system_chat_saved_the_game_lines() {
+        let tmp = std::env::temp_dir().join(format!("portunus-system-chat-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let server_dir = tmp.join("server");
+        let backup_dir = tmp.join("backups");
+        fs::create_dir_all(&server_dir).unwrap();
+        fs::write(server_dir.join("world.dat"), b"world-data").unwrap();
+
+        let sent_commands = Arc::new(Mutex::new(Vec::new()));
+        let exit_notify = Arc::new(Notify::new());
+        let runner = RecordingRunner {
+            sent_commands: Arc::clone(&sent_commands),
+            exit_notify,
+        };
+        let controller = Arc::new(DaemonController::new_with_config(
+            server_dir,
+            Arc::new(PodmanRuntime::new(runner)),
+            Arc::new(MockPreparer {
+                delay: Duration::ZERO,
+            }),
+            Duration::from_secs(5),
+            None,
+            None,
+            BackupConfig {
+                backup_dir: backup_dir.clone(),
+                ..BackupConfig::default()
+            },
+            Duration::from_secs(5),
+        ));
+
+        controller.start(None).unwrap();
+        for _ in 0..40 {
+            if controller.status().status == ServerState::Running {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        controller
+            .push_log_line("[12:06:40 INFO]: Done (14.647s)! For help, type \"help\"".to_string());
+
+        let ctrl_for_log = Arc::clone(&controller);
+        let cmds_for_log = Arc::clone(&sent_commands);
+        tokio::spawn(async move {
+            for _ in 0..100 {
+                if cmds_for_log
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|c| c.trim() == "save-all flush")
+                {
+                    ctrl_for_log.push_log_line(
+                        "[12:06:44 INFO]: System chat: Automatic saving is now disabled"
+                            .to_string(),
+                    );
+                    ctrl_for_log.push_log_line(
+                        "[12:06:44 INFO]: System chat: Saving the game (this may take a moment!)"
+                            .to_string(),
+                    );
+                    ctrl_for_log
+                        .push_log_line("[12:06:45 INFO]: System chat: Saved the game".to_string());
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+
+        controller.trigger_backup().unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            controller.wait_for_backup_or_restore_idle(),
+        )
+        .await
+        .expect("backup timed out on System chat: Saved the game");
+
+        let status = controller.status();
+        assert!(!status.backing_up);
+        assert!(
+            status.last_error.is_none(),
+            "unexpected error: {:?}",
+            status.last_error
+        );
+        assert_eq!(crate::backup::list_backups(&backup_dir).unwrap().len(), 1);
+        assert_eq!(
+            sent_commands.lock().unwrap().clone(),
+            vec!["save-off\n", "save-all flush\n", "save-on\n"]
+        );
 
         controller.stop().unwrap();
         assert!(controller.wait_until_stopped(Duration::from_secs(2)).await);
