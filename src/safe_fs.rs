@@ -9,12 +9,19 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use rustix::fs::{
-    fchmod, fstat, mkdirat, openat, renameat, statat, unlinkat, AtFlags, Dir, FileType, Mode,
-    OFlags, Stat, CWD,
+    fchmod, fstat, futimens, mkdirat, openat, renameat, statat, unlinkat, AtFlags, Dir, FileType,
+    Mode, OFlags, Stat, Timespec, Timestamps, CWD,
 };
 use rustix::io::Errno;
 
 pub const MAX_CONFIG_FILE_BYTES: usize = 64 * 1024;
+
+#[derive(Debug)]
+pub enum SafeOpen<T> {
+    Opened(T),
+    Missing,
+    NonRegular,
+}
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -85,33 +92,53 @@ impl DirFd {
         Ok(Self { fd })
     }
 
-    pub fn open_subdir(&self, name: &OsStr) -> Result<Self> {
+    pub fn try_open_subdir(&self, name: &OsStr) -> Result<SafeOpen<Self>> {
         validate_single_name(name)?;
         // O_DIRECTORY | O_NOFOLLOW fails immediately with ELOOP on symlinks and
         // ENOTDIR on non-directories (including FIFOs) without blocking.
-        let fd = openat(
+        let fd = match openat(
             &self.fd,
             name,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
-        )
-        .map_err(std::io::Error::from)
-        .with_context(|| {
-            format!(
-                "Failed to open subdirectory '{}' without following symlinks",
-                name.to_string_lossy()
-            )
-        })?;
+        ) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => return Ok(SafeOpen::Missing),
+            Err(Errno::LOOP | Errno::NOTDIR) => return Ok(SafeOpen::NonRegular),
+            Err(err) => {
+                return Err(std::io::Error::from(err)).with_context(|| {
+                    format!(
+                        "Failed to open subdirectory '{}' without following symlinks",
+                        name.to_string_lossy()
+                    )
+                });
+            }
+        };
         let st = fstat(&fd)
             .map_err(std::io::Error::from)
             .with_context(|| format!("Failed to stat subdirectory '{}'", name.to_string_lossy()))?;
         if stat_file_type(&st) != FileType::Directory {
-            bail!(
-                "Refusing non-directory '{}' where a directory was expected",
-                name.to_string_lossy()
-            );
+            return Ok(SafeOpen::NonRegular);
         }
-        Ok(Self { fd })
+        Ok(SafeOpen::Opened(Self { fd }))
+    }
+
+    pub fn open_subdir(&self, name: &OsStr) -> Result<Self> {
+        match self.try_open_subdir(name)? {
+            SafeOpen::Opened(dir) => Ok(dir),
+            SafeOpen::Missing => Err(std::io::Error::new(
+                ErrorKind::NotFound,
+                format!("Subdirectory '{}' does not exist", name.to_string_lossy()),
+            ))
+            .with_context(|| format!("Failed to open subdirectory '{}'", name.to_string_lossy())),
+            SafeOpen::NonRegular => {
+                let display = name.to_string_lossy();
+                bail!(
+                    "Refusing non-directory '{display}' where a directory was expected; \
+                     remove or rename '{display}' in the server directory and retry"
+                );
+            }
+        }
     }
 
     pub fn stat(&self) -> Result<Stat> {
@@ -150,16 +177,13 @@ impl DirFd {
         Ok(names)
     }
 
-    pub fn open_regular_read(&self, name: &OsStr) -> Result<Option<File>> {
+    pub fn try_open_regular_read(&self, name: &OsStr) -> Result<SafeOpen<File>> {
         validate_single_name(name)?;
         let Some(st) = self.stat_child(name)? else {
-            return Ok(None);
+            return Ok(SafeOpen::Missing);
         };
         if stat_file_type(&st) != FileType::RegularFile {
-            bail!(
-                "Refusing to open non-regular file '{}'",
-                name.to_string_lossy()
-            );
+            return Ok(SafeOpen::NonRegular);
         }
 
         // O_NONBLOCK ensures a concurrent swap to a FIFO cannot hang openat.
@@ -170,10 +194,8 @@ impl DirFd {
             Mode::empty(),
         ) {
             Ok(fd) => fd,
-            Err(Errno::NOENT) => return Ok(None),
-            Err(Errno::LOOP) => {
-                bail!("Refusing to follow symlink '{}'", name.to_string_lossy());
-            }
+            Err(Errno::NOENT) => return Ok(SafeOpen::Missing),
+            Err(Errno::LOOP) => return Ok(SafeOpen::NonRegular),
             Err(err) => {
                 return Err(std::io::Error::from(err))
                     .with_context(|| format!("Failed to open '{}'", name.to_string_lossy()));
@@ -184,13 +206,24 @@ impl DirFd {
             .map_err(std::io::Error::from)
             .with_context(|| format!("Failed to stat open file '{}'", name.to_string_lossy()))?;
         if stat_file_type(&fst) != FileType::RegularFile {
-            bail!(
-                "Refusing to read non-regular file '{}'",
-                name.to_string_lossy()
-            );
+            return Ok(SafeOpen::NonRegular);
         }
 
-        Ok(Some(File::from(fd)))
+        Ok(SafeOpen::Opened(File::from(fd)))
+    }
+
+    pub fn open_regular_read(&self, name: &OsStr) -> Result<Option<File>> {
+        match self.try_open_regular_read(name)? {
+            SafeOpen::Opened(file) => Ok(Some(file)),
+            SafeOpen::Missing => Ok(None),
+            SafeOpen::NonRegular => {
+                let display = name.to_string_lossy();
+                bail!(
+                    "Refusing to open non-regular file '{display}'; \
+                     remove or rename '{display}' in the server directory and retry"
+                );
+            }
+        }
     }
 
     pub fn read_regular_to_string_capped(
@@ -294,9 +327,10 @@ impl DirFd {
     pub fn ensure_regular_or_absent(&self, name: &OsStr) -> Result<()> {
         if let Some(st) = self.stat_child(name)? {
             if stat_file_type(&st) != FileType::RegularFile {
+                let display = name.to_string_lossy();
                 bail!(
-                    "Refusing to replace non-regular file '{}'",
-                    name.to_string_lossy()
+                    "Refusing to replace non-regular file '{display}'; \
+                     remove or rename '{display}' in the server directory and retry"
                 );
             }
         }
@@ -375,16 +409,56 @@ impl DirFd {
         Ok(())
     }
 
+    pub fn set_mode(&self, mode: Mode) -> Result<()> {
+        fchmod(&self.fd, mode)
+            .map_err(std::io::Error::from)
+            .context("Failed to set directory permissions")
+    }
+
+    pub fn set_mtime(&self, secs: i64, nsec: u64) -> Result<()> {
+        let ts = Timespec {
+            tv_sec: secs,
+            tv_nsec: nsec.min(999_999_999) as i64,
+        };
+        let timestamps = Timestamps {
+            last_access: ts,
+            last_modification: ts,
+        };
+        futimens(&self.fd, &timestamps)
+            .map_err(std::io::Error::from)
+            .context("Failed to set directory timestamps")
+    }
+
     #[cfg(test)]
     pub fn as_borrowed_fd(&self) -> std::os::fd::BorrowedFd<'_> {
         std::os::fd::AsFd::as_fd(&self.fd)
     }
 }
 
+pub fn fstat_file(file: &File) -> Result<Stat> {
+    fstat(file)
+        .map_err(std::io::Error::from)
+        .context("Failed to stat file")
+}
+
 pub fn set_file_mode(file: &File, mode: Mode) -> Result<()> {
     fchmod(file, mode)
         .map_err(std::io::Error::from)
         .context("Failed to set file permissions")
+}
+
+pub fn set_file_mtime(file: &File, secs: i64, nsec: u64) -> Result<()> {
+    let ts = Timespec {
+        tv_sec: secs,
+        tv_nsec: nsec.min(999_999_999) as i64,
+    };
+    let timestamps = Timestamps {
+        last_access: ts,
+        last_modification: ts,
+    };
+    futimens(file, &timestamps)
+        .map_err(std::io::Error::from)
+        .context("Failed to set file timestamps")
 }
 
 pub fn open_parent_and_name(path: &Path) -> Result<(DirFd, OsString)> {

@@ -8,12 +8,12 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use reqwest::blocking::Client;
 use reqwest::Url;
-use rustix::fs::Mode;
+use rustix::fs::{FileType, Mode};
 use serde::Deserialize;
 use serde_json::Map;
 use sha2::{Digest, Sha256};
 
-use crate::safe_fs::{DirFd, DirTempFileGuard};
+use crate::safe_fs::{stat_file_type, DirFd, DirTempFileGuard};
 
 const DEFAULT_BASE_URL: &str = "https://fill.papermc.io/v3";
 const ALLOWED_DOWNLOAD_HOSTS: &[&str] =
@@ -328,6 +328,7 @@ impl PaperClient {
         }
 
         let part_prefix = format!(".{}.part-", build.jar_name);
+        sweep_stale_part_files(&dir_fd, &part_prefix);
         let part_mode = Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::ROTH;
         let (part_name, mut file) = dir_fd
             .create_unique_temp(&part_prefix, "", part_mode)
@@ -459,6 +460,25 @@ fn is_allowed_download_url(url: &Url, test_http_origin: Option<&(String, u16)>) 
             }
         }
         _ => false,
+    }
+}
+
+fn sweep_stale_part_files(dir_fd: &DirFd, part_prefix: &str) {
+    let Ok(names) = dir_fd.list_names() else {
+        return;
+    };
+    for name in names {
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with(part_prefix) {
+            continue;
+        }
+        if let Ok(Some(st)) = dir_fd.stat_child(&name) {
+            if stat_file_type(&st) == FileType::RegularFile {
+                let _ = dir_fd.unlink_child(&name);
+            }
+        }
     }
 }
 
@@ -989,6 +1009,53 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .expect("download_jar hung on FIFO");
         assert!(res.is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn download_jar_sweeps_stale_part_files_without_touching_symlinks() {
+        let jar_bytes = b"fake-paper-jar-content".to_vec();
+        let expected_hash = hex::encode(Sha256::digest(&jar_bytes));
+        let base_url = spawn_mock_server(vec![(
+            "/paper.jar",
+            "application/java-archive",
+            jar_bytes.clone(),
+        )]);
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("portunus-jar-sweep-{}-{nanos}", std::process::id()));
+        let dest_dir = root.join("server");
+        let outside = root.join("outside.txt");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&dest_dir).unwrap();
+        fs::write(&outside, b"keep-outside").unwrap();
+
+        let stale_regular = dest_dir.join(".paper-26.3-270.jar.part-999-0-0");
+        fs::write(&stale_regular, b"stale-partial").unwrap();
+        let stale_symlink = dest_dir.join(".paper-26.3-270.jar.part-symlink");
+        std::os::unix::fs::symlink(&outside, &stale_symlink).unwrap();
+
+        let client = PaperClient::with_base_url(&base_url).unwrap();
+        let build = PaperBuild {
+            mc_version: "26.3".to_string(),
+            build_id: 270,
+            jar_name: "paper-26.3-270.jar".to_string(),
+            download_url: format!("{base_url}/paper.jar"),
+            sha256: expected_hash,
+            size: jar_bytes.len() as u64,
+            min_java_version: Some(25),
+        };
+
+        let saved = client.download_jar(&build, &dest_dir).unwrap();
+        assert_eq!(fs::read(&saved).unwrap(), jar_bytes);
+        assert!(!stale_regular.exists());
+        assert!(fs::symlink_metadata(&stale_symlink).is_ok());
+        assert_eq!(fs::read(&outside).unwrap(), b"keep-outside");
 
         let _ = fs::remove_dir_all(&root);
     }

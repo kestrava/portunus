@@ -340,6 +340,8 @@ impl DaemonController {
         self.shutdown_tx.subscribe()
     }
 
+    // Refreshed when the sleep listener is bound and after restore, so edits
+    // to server.properties while sleeping take effect on the next wake/stop cycle.
     pub async fn refresh_max_players(&self) -> u32 {
         let dir = self.dir.clone();
         let val = tokio::task::spawn_blocking(move || crate::sleep::read_max_players(&dir))

@@ -11,8 +11,8 @@ use rustix::fs::{FileType, Mode};
 use serde::{Deserialize, Serialize};
 
 use crate::safe_fs::{
-    open_parent_and_name, set_file_mode, stat_file_type, stat_mtime, validate_single_name, DirFd,
-    DirTempFileGuard,
+    fstat_file, is_not_found_error, open_parent_and_name, set_file_mode, set_file_mtime,
+    stat_file_type, stat_mtime, validate_single_name, DirFd, DirTempFileGuard, SafeOpen,
 };
 
 pub const DEFAULT_BACKUP_KEEP: usize = 7;
@@ -20,6 +20,7 @@ pub const DEFAULT_BACKUP_AT: &str = "04:00";
 const BACKUP_PREFIX: &str = "portunus-";
 const BACKUP_SUFFIX: &str = ".tar.zst";
 const EXCLUDED_TOP_LEVEL_DIRS: &[&str] = &["logs", "cache"];
+const MAX_SKIP_WARNINGS: usize = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackupInfo {
@@ -206,12 +207,23 @@ pub fn generate_backup_filename(backup_dir: &Path, now: DateTime<Local>) -> Stri
     format!("{base}-{}{BACKUP_SUFFIX}", std::process::id())
 }
 
+fn warn_skipped(rel: &Path, skipped_count: &mut usize, phase: &str) {
+    *skipped_count += 1;
+    if *skipped_count <= MAX_SKIP_WARNINGS {
+        eprintln!(
+            "Warning: skipping non-regular entry '{}' during {phase}.",
+            rel.display()
+        );
+    }
+}
+
 fn append_dir_filtered_fd<W: Write>(
     builder: &mut tar::Builder<W>,
     dir_fd: &DirFd,
     rel_prefix: &Path,
     is_root: bool,
     cancel: Option<&AtomicBool>,
+    skipped_count: &mut usize,
 ) -> Result<()> {
     if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
         bail!("Backup cancelled.");
@@ -236,13 +248,11 @@ fn append_dir_filtered_fd<W: Write>(
 
         match stat_file_type(&stat) {
             FileType::Directory => {
-                let child_fd = match dir_fd.open_subdir(&name) {
-                    Ok(fd) => fd,
-                    Err(err) => {
-                        eprintln!(
-                            "Warning: skipping '{}' during backup: {err:#}",
-                            rel.display()
-                        );
+                let child_fd = match dir_fd.try_open_subdir(&name)? {
+                    SafeOpen::Opened(fd) => fd,
+                    SafeOpen::Missing => continue,
+                    SafeOpen::NonRegular => {
+                        warn_skipped(&rel, skipped_count, "backup");
                         continue;
                     }
                 };
@@ -251,6 +261,8 @@ fn append_dir_filtered_fd<W: Write>(
                 header.set_entry_type(tar::EntryType::Directory);
                 header.set_size(0);
                 header.set_mode(child_stat.st_mode & 0o7777);
+                header.set_uid(u64::from(child_stat.st_uid));
+                header.set_gid(u64::from(child_stat.st_gid));
                 if let Ok(mtime) = u64::try_from(child_stat.st_mtime) {
                     header.set_mtime(mtime);
                 }
@@ -259,17 +271,14 @@ fn append_dir_filtered_fd<W: Write>(
                     .with_context(|| {
                         format!("Failed to add directory '{}' to archive", rel.display())
                     })?;
-                append_dir_filtered_fd(builder, &child_fd, &rel, false, cancel)?;
+                append_dir_filtered_fd(builder, &child_fd, &rel, false, cancel, skipped_count)?;
             }
             FileType::RegularFile => {
-                let mut file = match dir_fd.open_regular_read(&name) {
-                    Ok(Some(f)) => f,
-                    Ok(None) => continue,
-                    Err(err) => {
-                        eprintln!(
-                            "Warning: skipping '{}' during backup: {err:#}",
-                            rel.display()
-                        );
+                let mut file = match dir_fd.try_open_regular_read(&name)? {
+                    SafeOpen::Opened(f) => f,
+                    SafeOpen::Missing => continue,
+                    SafeOpen::NonRegular => {
+                        warn_skipped(&rel, skipped_count, "backup");
                         continue;
                     }
                 };
@@ -278,10 +287,7 @@ fn append_dir_filtered_fd<W: Write>(
                 })?;
             }
             _ => {
-                eprintln!(
-                    "Warning: skipping non-regular entry '{}' during backup.",
-                    rel.display()
-                );
+                warn_skipped(&rel, skipped_count, "backup");
             }
         }
     }
@@ -334,7 +340,18 @@ pub fn create_archive_cancellable(
     let encoder = zstd::Encoder::new(file, 3).context("Failed to initialize zstd encoder")?;
     let mut builder = tar::Builder::new(encoder);
     builder.follow_symlinks(false);
-    append_dir_filtered_fd(&mut builder, &server_fd, Path::new(""), true, cancel)?;
+    let mut skipped_count = 0usize;
+    append_dir_filtered_fd(
+        &mut builder,
+        &server_fd,
+        Path::new(""),
+        true,
+        cancel,
+        &mut skipped_count,
+    )?;
+    if skipped_count > MAX_SKIP_WARNINGS {
+        eprintln!("Warning: skipped {skipped_count} non-regular entries total during backup.");
+    }
 
     let encoder = builder
         .into_inner()
@@ -508,15 +525,9 @@ fn dir_has_mtime_at_or_after_fd(
                 if stat_mtime(&stat).is_some_and(|mtime| mtime >= threshold) {
                     return Ok(true);
                 }
-                let child_fd = match dir_fd.open_subdir(&name) {
-                    Ok(fd) => fd,
-                    Err(err) => {
-                        eprintln!(
-                            "Warning: skipping '{}' during change check: {err:#}",
-                            name.to_string_lossy()
-                        );
-                        continue;
-                    }
+                let child_fd = match dir_fd.try_open_subdir(&name)? {
+                    SafeOpen::Opened(fd) => fd,
+                    SafeOpen::Missing | SafeOpen::NonRegular => continue,
                 };
                 if dir_has_mtime_at_or_after_fd(&child_fd, threshold, false)? {
                     return Ok(true);
@@ -531,8 +542,10 @@ fn dir_has_mtime_at_or_after_fd(
 }
 
 pub fn has_changes_since_last_backup(server_dir: &Path, backup_dir: &Path) -> Result<bool> {
-    let Ok(root_fd) = DirFd::open(server_dir) else {
-        return Ok(false);
+    let root_fd = match DirFd::open(server_dir) {
+        Ok(fd) => fd,
+        Err(err) if is_not_found_error(&err) => return Ok(false),
+        Err(err) => return Err(err),
     };
     let backups = list_backups(backup_dir)?;
     let Some(newest) = backups.first() else {
@@ -589,10 +602,13 @@ fn copy_entry_fd(
     match stat_file_type(&st) {
         FileType::Directory => {
             let src_sub = src_dir.open_subdir(src_name)?;
-            let dst_sub = dst_dir.ensure_subdir(dst_name, Mode::from_raw_mode(0o755))?;
+            let src_stat = src_sub.stat()?;
+            let dst_sub = dst_dir.ensure_subdir(dst_name, Mode::RWXU)?;
             for child in src_sub.list_names()? {
                 copy_entry_fd(&src_sub, &child, &dst_sub, &child)?;
             }
+            dst_sub.set_mode(Mode::from_raw_mode(src_stat.st_mode & 0o777))?;
+            let _ = dst_sub.set_mtime(src_stat.st_mtime, src_stat.st_mtime_nsec);
         }
         FileType::RegularFile => {
             let Some(mut src_file) = src_dir.open_regular_read(src_name)? else {
@@ -601,7 +617,8 @@ fn copy_entry_fd(
                     src_name.to_string_lossy()
                 );
             };
-            let mut dst_file = dst_dir.create_exclusive(dst_name, Mode::from_raw_mode(0o644))?;
+            let src_stat = fstat_file(&src_file)?;
+            let mut dst_file = dst_dir.create_exclusive(dst_name, Mode::RUSR | Mode::WUSR)?;
             std::io::copy(&mut src_file, &mut dst_file).with_context(|| {
                 format!(
                     "Failed to copy '{}' to '{}'",
@@ -610,6 +627,8 @@ fn copy_entry_fd(
                 )
             })?;
             dst_file.flush()?;
+            set_file_mode(&dst_file, Mode::from_raw_mode(src_stat.st_mode & 0o777))?;
+            let _ = set_file_mtime(&dst_file, src_stat.st_mtime, src_stat.st_mtime_nsec);
         }
         _ => {
             eprintln!(
@@ -633,14 +652,13 @@ fn move_entry(src: &Path, dst: &Path) -> Result<()> {
     let (dst_dir, dst_name) = open_parent_and_name(dst)?;
     match src_dir.rename_to(&src_name, &dst_dir, &dst_name) {
         Ok(()) => Ok(()),
-        Err(err) if err.raw_os_error() == Some(18) /* EXDEV */ => {
+        Err(err) if err.raw_os_error() == Some(rustix::io::Errno::XDEV.raw_os_error()) => {
             copy_entry_fd(&src_dir, &src_name, &dst_dir, &dst_name)?;
             src_dir.remove_child_recursive(&src_name)?;
             Ok(())
         }
-        Err(err) => Err(err).with_context(|| {
-            format!("Failed to move '{}' to '{}'", src.display(), dst.display())
-        }),
+        Err(err) => Err(err)
+            .with_context(|| format!("Failed to move '{}' to '{}'", src.display(), dst.display())),
     }
 }
 
@@ -664,7 +682,11 @@ fn list_non_excluded_entries(dir: &Path) -> Result<Vec<OsString>> {
     Ok(names)
 }
 
-fn unpack_archive_safely(backup_dir: &Path, id: &str, staging_dir: &Path) -> Result<()> {
+struct UnpackStats {
+    skipped_entries: usize,
+}
+
+fn unpack_archive_safely(backup_dir: &Path, id: &str, staging_dir: &Path) -> Result<UnpackStats> {
     let backup_fd = DirFd::open(backup_dir)?;
     let archive_file = backup_fd
         .open_regular_read(OsStr::new(id))?
@@ -674,7 +696,9 @@ fn unpack_archive_safely(backup_dir: &Path, id: &str, staging_dir: &Path) -> Res
     let mut archive = tar::Archive::new(decoder);
 
     let dir_mode = Mode::from_raw_mode(0o755);
-    let default_file_mode = Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::ROTH;
+    let initial_file_mode = Mode::RUSR | Mode::WUSR;
+    let mut skipped_entries = 0usize;
+    let mut dir_metadata: Vec<(Vec<OsString>, Option<u32>, Option<u64>)> = Vec::new();
 
     for entry_res in archive
         .entries()
@@ -714,6 +738,11 @@ fn unpack_archive_safely(backup_dir: &Path, id: &str, staging_dir: &Path) -> Res
                 for seg in &parts {
                     cur = cur.ensure_subdir(seg, dir_mode)?;
                 }
+                dir_metadata.push((
+                    parts,
+                    entry.header().mode().ok(),
+                    entry.header().mtime().ok(),
+                ));
             }
             tar::EntryType::Regular | tar::EntryType::Continuous => {
                 let mut cur = DirFd::open(staging_dir)?;
@@ -731,7 +760,7 @@ fn unpack_archive_safely(backup_dir: &Path, id: &str, staging_dir: &Path) -> Res
                         );
                     }
                 }
-                let mut out_file = cur.create_exclusive(leaf, default_file_mode)?;
+                let mut out_file = cur.create_exclusive(leaf, initial_file_mode)?;
                 std::io::copy(&mut entry, &mut out_file).with_context(|| {
                     format!(
                         "Failed to extract '{}' during restore",
@@ -742,6 +771,13 @@ fn unpack_archive_safely(backup_dir: &Path, id: &str, staging_dir: &Path) -> Res
                 if let Ok(raw_mode) = entry.header().mode() {
                     let safe_bits = (raw_mode & 0o777) | 0o600;
                     let _ = set_file_mode(&out_file, Mode::from_raw_mode(safe_bits));
+                } else {
+                    let _ = set_file_mode(&out_file, Mode::from_raw_mode(0o644));
+                }
+                if let Ok(mtime) = entry.header().mtime() {
+                    if let Ok(secs) = i64::try_from(mtime) {
+                        let _ = set_file_mtime(&out_file, secs, 0);
+                    }
                 }
             }
             tar::EntryType::XGlobalHeader
@@ -749,16 +785,34 @@ fn unpack_archive_safely(backup_dir: &Path, id: &str, staging_dir: &Path) -> Res
             | tar::EntryType::GNULongName
             | tar::EntryType::GNULongLink => {}
             _ => {
-                eprintln!(
-                    "Warning: skipping non-regular archive entry '{}' ({:?}) during restore.",
-                    entry_path.display(),
-                    entry_type
-                );
+                warn_skipped(&entry_path, &mut skipped_entries, "restore");
             }
         }
     }
 
-    Ok(())
+    if skipped_entries > MAX_SKIP_WARNINGS {
+        eprintln!("Warning: skipped {skipped_entries} non-regular entries total during restore.");
+    }
+
+    // Apply directory modes and mtimes deepest-first after all children are written.
+    dir_metadata.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
+    for (parts, mode_opt, mtime_opt) in dir_metadata {
+        let mut cur = DirFd::open(staging_dir)?;
+        for seg in &parts {
+            cur = cur.open_subdir(seg)?;
+        }
+        if let Some(raw_mode) = mode_opt {
+            let safe_bits = (raw_mode & 0o777) | 0o700;
+            let _ = cur.set_mode(Mode::from_raw_mode(safe_bits));
+        }
+        if let Some(mtime) = mtime_opt {
+            if let Ok(secs) = i64::try_from(mtime) {
+                let _ = cur.set_mtime(secs, 0);
+            }
+        }
+    }
+
+    Ok(UnpackStats { skipped_entries })
 }
 
 pub fn restore_archive(server_dir: &Path, backup_dir: &Path, id: &str, keep: usize) -> Result<()> {
@@ -803,8 +857,21 @@ where
         nanos
     )))?;
 
-    unpack_archive_safely(backup_dir, id, &staging_dir.path)
+    let unpack_stats = unpack_archive_safely(backup_dir, id, &staging_dir.path)
         .with_context(|| format!("Failed to extract backup '{}'", archive_path.display()))?;
+    let staged_entries = list_non_excluded_entries(&staging_dir.path)?;
+    if staged_entries.is_empty() && unpack_stats.skipped_entries > 0 {
+        bail!(
+            "Backup '{id}' contains no restorable regular files ({} non-regular {} skipped); \
+             aborting restore to preserve the current server directory.",
+            unpack_stats.skipped_entries,
+            if unpack_stats.skipped_entries == 1 {
+                "entry"
+            } else {
+                "entries"
+            }
+        );
+    }
 
     // 3. Swap contents of server_dir without renaming server_dir itself, leaving logs/ and cache/ in place.
     fs::create_dir_all(server_dir).with_context(|| {
@@ -847,7 +914,6 @@ where
         moved_to_old.push(name);
     }
 
-    let staged_entries = list_non_excluded_entries(&staging_dir.path)?;
     let mut moved_from_staging: Vec<OsString> = Vec::with_capacity(staged_entries.len());
     for name in staged_entries {
         let src = staging_dir.path.join(&name);
@@ -1331,7 +1397,16 @@ mod tests {
         let mut tar_bytes = Vec::new();
         {
             let mut builder = tar::Builder::new(&mut tar_bytes);
-            append_dir_filtered_fd(&mut builder, &root_fd, Path::new(""), true, None).unwrap();
+            let mut skipped = 0usize;
+            append_dir_filtered_fd(
+                &mut builder,
+                &root_fd,
+                Path::new(""),
+                true,
+                None,
+                &mut skipped,
+            )
+            .unwrap();
             builder.finish().unwrap();
         }
         let mut archive = tar::Archive::new(tar_bytes.as_slice());
@@ -1495,6 +1570,283 @@ mod tests {
         assert_eq!(fs::read(dst.join("ok.txt")).unwrap(), b"regular-data");
         assert!(fs::symlink_metadata(dst.join("link.txt")).is_err());
         assert!(fs::symlink_metadata(dst.join("pipe.fifo")).is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn backup_and_change_check_fail_on_unreadable_entries() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        struct ModeRestoreGuard {
+            paths: Vec<(PathBuf, u32)>,
+        }
+        impl Drop for ModeRestoreGuard {
+            fn drop(&mut self) {
+                for (path, mode) in self.paths.iter().rev() {
+                    let _ = fs::set_permissions(path, fs::Permissions::from_mode(*mode));
+                }
+            }
+        }
+
+        let root = make_temp_dir("unreadable");
+        if fs::metadata(&root).unwrap().uid() == 0 {
+            let _ = fs::remove_dir_all(&root);
+            return;
+        }
+
+        let server_dir = root.join("server");
+        let backup_dir = root.join("backups");
+        let locked_dir = server_dir.join("locked_dir");
+        fs::create_dir_all(&locked_dir).unwrap();
+        fs::write(server_dir.join("ok.txt"), b"ok").unwrap();
+
+        let mut guard = ModeRestoreGuard { paths: Vec::new() };
+        guard.paths.push((locked_dir.clone(), 0o700));
+        fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000)).unwrap();
+
+        assert!(
+            create_archive(&server_dir, &backup_dir).is_err(),
+            "backup must fail when a subdirectory is unreadable"
+        );
+
+        let root_fd = DirFd::open(&server_dir).unwrap();
+        let future_threshold = SystemTime::now() + Duration::from_secs(3600);
+        assert!(
+            dir_has_mtime_at_or_after_fd(&root_fd, future_threshold, true).is_err(),
+            "change check must fail when a subdirectory is unreadable"
+        );
+        drop(root_fd);
+
+        fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let unreadable_file = server_dir.join("unreadable.dat");
+        fs::write(&unreadable_file, b"secret").unwrap();
+        guard.paths.push((unreadable_file.clone(), 0o600));
+        fs::set_permissions(&unreadable_file, fs::Permissions::from_mode(0o000)).unwrap();
+
+        assert!(
+            create_archive(&server_dir, &backup_dir).is_err(),
+            "backup must fail when a regular file is unreadable"
+        );
+
+        drop(guard);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn restore_cross_filesystem_preserves_file_and_dir_modes() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let root = make_temp_dir("copy-modes");
+        let src = root.join("src");
+        let dst = root.join("dst");
+        fs::create_dir_all(src.join("private_dir")).unwrap();
+        fs::write(src.join("start.sh"), b"#!/bin/sh\necho hi\n").unwrap();
+        fs::write(src.join("secret.conf"), b"password=secret\n").unwrap();
+        fs::write(src.join("private_dir/inner.txt"), b"inner").unwrap();
+
+        fs::set_permissions(src.join("start.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(src.join("secret.conf"), fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(src.join("private_dir"), fs::Permissions::from_mode(0o700)).unwrap();
+
+        copy_recursive(&src, &dst).unwrap();
+        assert_eq!(
+            fs::metadata(dst.join("start.sh")).unwrap().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::metadata(dst.join("secret.conf")).unwrap().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(dst.join("private_dir")).unwrap().mode() & 0o777,
+            0o700
+        );
+        let _ = fs::remove_dir_all(&root);
+
+        // If /dev/shm is on a different filesystem from temp_dir, run a full EXDEV restore round-trip.
+        let shm = Path::new("/dev/shm");
+        let tmp_base = std::env::temp_dir();
+        if let (Ok(shm_meta), Ok(tmp_meta)) = (fs::metadata(shm), fs::metadata(&tmp_base)) {
+            if shm_meta.dev() != tmp_meta.dev() {
+                struct CleanupGuard(PathBuf);
+                impl Drop for CleanupGuard {
+                    fn drop(&mut self) {
+                        let _ = fs::remove_dir_all(&self.0);
+                    }
+                }
+
+                let nanos = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos();
+                let shm_root = shm.join(format!(
+                    "portunus-exdev-test-{}-{nanos}",
+                    std::process::id()
+                ));
+                let _shm_guard = CleanupGuard(shm_root.clone());
+                let server_dir = shm_root.join("server");
+                let backup_root = make_temp_dir("exdev-backups");
+                let _bkp_guard = CleanupGuard(backup_root.clone());
+
+                fs::create_dir_all(server_dir.join("private_dir")).unwrap();
+                fs::write(server_dir.join("start.sh"), b"#!/bin/sh\necho hi\n").unwrap();
+                fs::write(server_dir.join("secret.conf"), b"password=secret\n").unwrap();
+                fs::write(server_dir.join("private_dir/inner.txt"), b"inner").unwrap();
+
+                fs::set_permissions(
+                    server_dir.join("start.sh"),
+                    fs::Permissions::from_mode(0o755),
+                )
+                .unwrap();
+                fs::set_permissions(
+                    server_dir.join("secret.conf"),
+                    fs::Permissions::from_mode(0o600),
+                )
+                .unwrap();
+                fs::set_permissions(
+                    server_dir.join("private_dir"),
+                    fs::Permissions::from_mode(0o700),
+                )
+                .unwrap();
+
+                let info = create_archive(&server_dir, &backup_root).unwrap();
+                fs::write(server_dir.join("start.sh"), b"modified").unwrap();
+                restore_archive(&server_dir, &backup_root, &info.id, 7).unwrap();
+
+                assert_eq!(
+                    fs::metadata(server_dir.join("start.sh")).unwrap().mode() & 0o777,
+                    0o755
+                );
+                assert_eq!(
+                    fs::metadata(server_dir.join("secret.conf")).unwrap().mode() & 0o777,
+                    0o600
+                );
+                assert_eq!(
+                    fs::metadata(server_dir.join("private_dir")).unwrap().mode() & 0o777,
+                    0o700
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn restore_preserves_file_and_directory_mtimes() {
+        use std::os::unix::fs::MetadataExt;
+
+        let root = make_temp_dir("restore-mtime");
+        let server_dir = root.join("server");
+        let backup_dir = root.join("backups");
+        let restored_dir = root.join("restored");
+        fs::create_dir_all(server_dir.join("world")).unwrap();
+        fs::write(server_dir.join("world/level.dat"), b"world-2020").unwrap();
+
+        let target_secs: i64 = 1_577_836_800; // 2020-01-01T00:00:00Z
+        let world_fd = DirFd::open(&server_dir.join("world")).unwrap();
+        let file = world_fd
+            .open_regular_read(OsStr::new("level.dat"))
+            .unwrap()
+            .unwrap();
+        set_file_mtime(&file, target_secs, 0).unwrap();
+        drop(file);
+        world_fd.set_mtime(target_secs, 0).unwrap();
+        drop(world_fd);
+
+        let info = create_archive(&server_dir, &backup_dir).unwrap();
+        restore_archive(&restored_dir, &backup_dir, &info.id, 7).unwrap();
+
+        assert_eq!(
+            fs::metadata(restored_dir.join("world/level.dat"))
+                .unwrap()
+                .mtime(),
+            target_secs
+        );
+        assert_eq!(
+            fs::metadata(restored_dir.join("world")).unwrap().mtime(),
+            target_secs
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn restore_refuses_all_symlink_archive_without_wiping_server_dir() {
+        let root = make_temp_dir("restore-empty-skipped");
+        let server_dir = root.join("server");
+        let backup_dir = root.join("backups");
+        let outside = root.join("outside.txt");
+        fs::create_dir_all(server_dir.join("world")).unwrap();
+        fs::create_dir_all(&backup_dir).unwrap();
+        fs::write(&outside, b"outside").unwrap();
+        fs::write(server_dir.join("world/level.dat"), b"live-world").unwrap();
+
+        let id = "portunus-20261204-040000.tar.zst";
+        let archive_path = backup_dir.join(id);
+        {
+            let file = File::create(&archive_path).unwrap();
+            let encoder = zstd::Encoder::new(file, 3).unwrap();
+            let mut builder = tar::Builder::new(encoder);
+
+            let mut sym_hdr = tar::Header::new_gnu();
+            sym_hdr.set_entry_type(tar::EntryType::Symlink);
+            sym_hdr.set_mode(0o777);
+            sym_hdr.set_size(0);
+            builder
+                .append_link(&mut sym_hdr, "only_link", &outside)
+                .unwrap();
+
+            let encoder = builder.into_inner().unwrap();
+            encoder.finish().unwrap();
+        }
+
+        let err = restore_archive(&server_dir, &backup_dir, id, 7).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("no restorable regular files"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(
+            fs::read(server_dir.join("world/level.dat")).unwrap(),
+            b"live-world"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn has_changes_since_last_backup_ignores_symlinked_dir_with_newer_outside_file() {
+        let root = make_temp_dir("mtime-symlink");
+        let server_dir = root.join("server");
+        let backup_dir = root.join("backups");
+        let outside_dir = root.join("outside");
+        fs::create_dir_all(server_dir.join("world")).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+        fs::write(server_dir.join("world/level.dat"), b"world").unwrap();
+
+        let _info = create_archive(&server_dir, &backup_dir).unwrap();
+
+        // Backdate server_dir contents to well before the backup timestamp.
+        let past_secs: i64 = 1_000_000;
+        let world_fd = DirFd::open(&server_dir.join("world")).unwrap();
+        let file = world_fd
+            .open_regular_read(OsStr::new("level.dat"))
+            .unwrap()
+            .unwrap();
+        set_file_mtime(&file, past_secs, 0).unwrap();
+        drop(file);
+        world_fd.set_mtime(past_secs, 0).unwrap();
+        drop(world_fd);
+
+        // Create a fresh file outside and link it from server_dir, then backdate server_dir.
+        fs::write(outside_dir.join("fresh.txt"), b"newer-than-backup").unwrap();
+        std::os::unix::fs::symlink(&outside_dir, server_dir.join("ext_link")).unwrap();
+        let root_fd = DirFd::open(&server_dir).unwrap();
+        root_fd.set_mtime(past_secs, 0).unwrap();
+        drop(root_fd);
+
+        assert!(
+            !has_changes_since_last_backup(&server_dir, &backup_dir).unwrap(),
+            "symlinked outside directory must not be traversed for mtime checks"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
