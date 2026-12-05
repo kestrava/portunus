@@ -425,8 +425,35 @@ impl DaemonController {
         guard.restoring = restoring;
     }
 
+    fn parse_paper_log_line(line: &str) -> Option<(&str, &str)> {
+        let bytes = line.as_bytes();
+        if bytes.len() < 12 || bytes[0] != b'[' {
+            return None;
+        }
+        if !(bytes[1].is_ascii_digit()
+            && bytes[2].is_ascii_digit()
+            && bytes[3] == b':'
+            && bytes[4].is_ascii_digit()
+            && bytes[5].is_ascii_digit()
+            && bytes[6] == b':'
+            && bytes[7].is_ascii_digit()
+            && bytes[8].is_ascii_digit()
+            && bytes[9] == b' ')
+        {
+            return None;
+        }
+        let (level, msg) = line[10..].split_once("]: ")?;
+        if level.is_empty() || !level.bytes().all(|b| b.is_ascii_uppercase()) {
+            return None;
+        }
+        Some((level, msg))
+    }
+
     pub fn push_log_line(&self, line: String) {
-        let became_ready = if !line.starts_with("> ") && line.contains("Done (") {
+        let became_ready = if matches!(
+            Self::parse_paper_log_line(&line),
+            Some(("INFO", msg)) if msg.starts_with("Done (")
+        ) {
             let mut guard = self.inner.lock().expect("daemon state lock poisoned");
             if guard.state == ServerState::Running && !guard.ready {
                 guard.ready = true;
@@ -1180,8 +1207,19 @@ impl DaemonController {
     }
 
     fn is_command_failure_line(line: &str) -> bool {
-        line.contains("Command exception")
-            || line.contains("An unexpected error occurred while trying to execute that command")
+        let Some((_level, msg)) = Self::parse_paper_log_line(line) else {
+            return false;
+        };
+        let is_cmd_error = msg.starts_with("Command exception")
+            || msg.starts_with("An unexpected error occurred while trying to execute that command");
+        is_cmd_error && (msg.contains("save-off") || msg.contains("save-all"))
+    }
+
+    fn is_saved_the_game_line(line: &str) -> bool {
+        matches!(
+            Self::parse_paper_log_line(line),
+            Some(("INFO", msg)) if msg.trim_end() == "Saved the game"
+        )
     }
 
     async fn wait_for_saved_the_game(
@@ -1226,7 +1264,7 @@ impl DaemonController {
                                 if Self::is_command_failure_line(&entry.line) {
                                     bail!("Server failed to execute backup command: {}", entry.line);
                                 }
-                                if entry.line.contains("Saved the game") {
+                                if Self::is_saved_the_game_line(&entry.line) {
                                     return Ok(());
                                 }
                             }
@@ -1240,7 +1278,7 @@ impl DaemonController {
                                     if Self::is_command_failure_line(&entry.line) {
                                         bail!("Server failed to execute backup command: {}", entry.line);
                                     }
-                                    if entry.line.contains("Saved the game") {
+                                    if Self::is_saved_the_game_line(&entry.line) {
                                         return Ok(());
                                     }
                                 }
@@ -1834,6 +1872,11 @@ async fn handle_status(State(controller): State<Arc<DaemonController>>) -> Json<
 fn validate_mc_version(version: &str) -> bool {
     !version.is_empty()
         && version.len() <= 64
+        && version != "."
+        && version != ".."
+        && !version.contains("..")
+        && !version.contains('/')
+        && !version.contains('\\')
         && version
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
@@ -4850,6 +4893,184 @@ mod tests {
         assert!(sent_commands.lock().unwrap().is_empty());
         assert!(crate::backup::list_backups(&backup_dir).unwrap().is_empty());
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn validate_mc_version_rejects_dot_dotdot_and_paths() {
+        assert!(validate_mc_version("1.21.4"));
+        assert!(validate_mc_version("26.3"));
+        assert!(validate_mc_version("26.4-rc-1"));
+        assert!(validate_mc_version("1.21.4_pre1"));
+
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../1.21.4",
+            "1.21..4",
+            "1.21/4",
+            "1.21\\4",
+            "/1.21.4",
+        ] {
+            assert!(
+                !validate_mc_version(bad),
+                "expected mc_version '{bad}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn paper_log_matching_requires_genuine_server_log_prefix() {
+        assert_eq!(
+            DaemonController::parse_paper_log_line("[12:00:00 INFO]: Saved the game"),
+            Some(("INFO", "Saved the game"))
+        );
+        assert_eq!(
+            DaemonController::parse_paper_log_line("Saved the game"),
+            None
+        );
+        assert_eq!(
+            DaemonController::parse_paper_log_line("> say Done (1.0s)"),
+            None
+        );
+
+        assert!(DaemonController::is_saved_the_game_line(
+            "[12:00:00 INFO]: Saved the game"
+        ));
+        assert!(!DaemonController::is_saved_the_game_line(
+            "[12:00:00 INFO]: <Player> Saved the game"
+        ));
+        assert!(!DaemonController::is_saved_the_game_line("Saved the game"));
+
+        assert!(DaemonController::is_command_failure_line(
+            "[18:09:01 ERROR]: Command exception: /save-all flush"
+        ));
+        assert!(DaemonController::is_command_failure_line(
+            "[18:09:01 ERROR]: An unexpected error occurred while trying to execute that command: save-off"
+        ));
+        assert!(!DaemonController::is_command_failure_line(
+            "[18:09:01 ERROR]: Command exception: /tp Steve Alex"
+        ));
+        assert!(!DaemonController::is_command_failure_line(
+            "[18:09:01 ERROR]: An unexpected error occurred while trying to execute that command"
+        ));
+        assert!(!DaemonController::is_command_failure_line(
+            "[18:09:01 INFO]: <Player> Command exception: /save-all flush"
+        ));
+        assert!(!DaemonController::is_command_failure_line(
+            "Command exception: /save-all flush"
+        ));
+    }
+
+    #[tokio::test]
+    async fn non_genuine_done_and_unrelated_command_exception_do_not_trigger_ready_or_abort_backup()
+    {
+        let tmp =
+            std::env::temp_dir().join(format!("portunus-log-matching-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let server_dir = tmp.join("server");
+        let backup_dir = tmp.join("backups");
+        fs::create_dir_all(&server_dir).unwrap();
+        fs::write(server_dir.join("world.dat"), b"world-data").unwrap();
+
+        let sent_commands = Arc::new(Mutex::new(Vec::new()));
+        let exit_notify = Arc::new(Notify::new());
+        let runner = RecordingRunner {
+            sent_commands: Arc::clone(&sent_commands),
+            exit_notify,
+        };
+        let controller = Arc::new(DaemonController::new_with_config(
+            server_dir,
+            Arc::new(PodmanRuntime::new(runner)),
+            Arc::new(MockPreparer {
+                delay: Duration::ZERO,
+            }),
+            Duration::from_secs(5),
+            None,
+            None,
+            BackupConfig {
+                backup_dir: backup_dir.clone(),
+                ..BackupConfig::default()
+            },
+            Duration::from_secs(5),
+        ));
+
+        controller.start(None).unwrap();
+        for _ in 0..40 {
+            if controller.status().status == ServerState::Running {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Non-genuine Done ( lines must not mark the server ready.
+        controller.push_log_line("Done (1.0s)! For help, type \"help\"".to_string());
+        controller.push_log_line("[12:00:00 INFO]: <Player> Done (1.0s)".to_string());
+        controller.push_log_line("[12:00:00 INFO]: [Plugin] Done (1.0s)".to_string());
+        {
+            let guard = controller.inner.lock().unwrap();
+            assert!(
+                !guard.ready,
+                "non-genuine Done ( line must not mark server ready"
+            );
+        }
+
+        // Genuine Done ( line marks the server ready.
+        controller
+            .push_log_line("[12:00:00 INFO]: Done (1.0s)! For help, type \"help\"".to_string());
+        {
+            let guard = controller.inner.lock().unwrap();
+            assert!(guard.ready, "genuine Done ( line should mark server ready");
+        }
+
+        // During backup, an unrelated Command exception and a fake Saved the game must not abort or complete early,
+        // while a genuine Saved the game completes the backup.
+        let ctrl_for_log = Arc::clone(&controller);
+        let cmds_for_log = Arc::clone(&sent_commands);
+        tokio::spawn(async move {
+            for _ in 0..100 {
+                if cmds_for_log
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|c| c.trim() == "save-all flush")
+                {
+                    ctrl_for_log.push_log_line(
+                        "[12:00:01 ERROR]: Command exception: /tp Steve Alex".to_string(),
+                    );
+                    ctrl_for_log.push_log_line(
+                        "[12:00:01 ERROR]: An unexpected error occurred while trying to execute that command".to_string(),
+                    );
+                    ctrl_for_log
+                        .push_log_line("[12:00:01 INFO]: <Player> Saved the game".to_string());
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    ctrl_for_log.push_log_line("[12:00:02 INFO]: Saved the game".to_string());
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+
+        controller.trigger_backup().unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            controller.wait_for_backup_or_restore_idle(),
+        )
+        .await
+        .expect("backup timed out");
+
+        let status = controller.status();
+        assert!(!status.backing_up);
+        assert!(
+            status.last_error.is_none(),
+            "unexpected error: {:?}",
+            status.last_error
+        );
+        assert_eq!(crate::backup::list_backups(&backup_dir).unwrap().len(), 1);
+
+        controller.stop().unwrap();
+        assert!(controller.wait_until_stopped(Duration::from_secs(2)).await);
         let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -1,16 +1,20 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use reqwest::blocking::Client;
+use reqwest::Url;
 use serde::Deserialize;
 use serde_json::Map;
 use sha2::{Digest, Sha256};
 
 const DEFAULT_BASE_URL: &str = "https://fill.papermc.io/v3";
+const ALLOWED_DOWNLOAD_HOSTS: &[&str] =
+    &["fill.papermc.io", "fill-data.papermc.io", "api.papermc.io"];
+const MAX_PAPER_JAR_BYTES: u64 = 512 * 1024 * 1024;
 const USER_AGENT: &str = concat!(
     env!("CARGO_PKG_NAME"),
     "/",
@@ -77,6 +81,7 @@ struct Checksums {
 pub struct PaperClient {
     client: Client,
     base_url: String,
+    test_http_origin: Option<(String, u16)>,
 }
 
 impl PaperClient {
@@ -85,16 +90,45 @@ impl PaperClient {
     }
 
     pub fn with_base_url(base_url: &str) -> Result<Self> {
+        let parsed_base = Url::parse(base_url)
+            .with_context(|| format!("Invalid PaperMC base URL: {base_url}"))?;
+        let test_http_origin = if parsed_base.scheme() == "http" {
+            match parsed_base.host_str() {
+                Some(host) if is_loopback_host(host) => Some((
+                    host.to_ascii_lowercase(),
+                    parsed_base.port_or_known_default().unwrap_or(80),
+                )),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        let redirect_origin = test_http_origin.clone();
+        let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() >= 10 {
+                return attempt.error("Too many redirects while downloading from PaperMC");
+            }
+            if is_allowed_download_url(attempt.url(), redirect_origin.as_ref()) {
+                attempt.follow()
+            } else {
+                let msg = format!("Refusing redirect to disallowed URL: {}", attempt.url());
+                attempt.error(msg)
+            }
+        });
+
         let client = Client::builder()
             .user_agent(USER_AGENT)
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(300))
+            .redirect(redirect_policy)
             .build()
             .context("Failed to initialize HTTP client")?;
 
         Ok(Self {
             client,
             base_url: base_url.trim_end_matches('/').to_string(),
+            test_http_origin,
         })
     }
 
@@ -214,6 +248,25 @@ impl PaperClient {
     }
 
     pub fn download_jar(&self, build: &PaperBuild, dest_dir: &Path) -> Result<PathBuf> {
+        validate_jar_name(&build.jar_name)?;
+        validate_sha256_hex(&build.sha256)?;
+        if build.size > MAX_PAPER_JAR_BYTES {
+            bail!(
+                "Paper JAR declared size ({} bytes) exceeds maximum allowed ({} bytes)",
+                build.size,
+                MAX_PAPER_JAR_BYTES
+            );
+        }
+
+        let parsed_url = Url::parse(&build.download_url)
+            .with_context(|| format!("Invalid Paper JAR download URL: {}", build.download_url))?;
+        if !is_allowed_download_url(&parsed_url, self.test_http_origin.as_ref()) {
+            bail!(
+                "Refusing to download Paper JAR from disallowed URL: {}",
+                build.download_url
+            );
+        }
+
         let final_path = dest_dir.join(&build.jar_name);
 
         if final_path.exists() {
@@ -239,11 +292,10 @@ impl PaperClient {
             build.size as f64 / (1024.0 * 1024.0)
         );
 
-        let mut resp = self
-            .client
-            .get(&build.download_url)
-            .send()
-            .with_context(|| format!("Failed to download Paper JAR from {}", build.download_url))?;
+        let mut resp =
+            self.client.get(parsed_url).send().with_context(|| {
+                format!("Failed to download Paper JAR from {}", build.download_url)
+            })?;
 
         if !resp.status().is_success() {
             bail!(
@@ -253,25 +305,56 @@ impl PaperClient {
             );
         }
 
+        if let Some(content_len) = resp.content_length() {
+            if content_len > MAX_PAPER_JAR_BYTES || content_len > build.size {
+                bail!(
+                    "Paper JAR response Content-Length ({} bytes) exceeds declared size ({} bytes, max {} bytes)",
+                    content_len,
+                    build.size,
+                    MAX_PAPER_JAR_BYTES
+                );
+            }
+        }
+
         let part_path = dest_dir.join(format!("{}.part", build.jar_name));
+        let limit = build.size.min(MAX_PAPER_JAR_BYTES);
         let download_result = (|| -> Result<()> {
             let mut file = File::create(&part_path)
                 .with_context(|| format!("Failed to create {}", part_path.display()))?;
             let mut hasher = Sha256::new();
             let mut buf = [0u8; 64 * 1024];
+            let mut total_read: u64 = 0;
 
             loop {
+                let remaining_with_probe = (limit - total_read).saturating_add(1);
+                let to_read = (buf.len() as u64).min(remaining_with_probe) as usize;
                 let n = resp
-                    .read(&mut buf)
+                    .read(&mut buf[..to_read])
                     .context("Failed while reading Paper JAR download stream")?;
                 if n == 0 {
                     break;
                 }
+                if total_read + (n as u64) > limit {
+                    bail!(
+                        "Downloaded Paper JAR exceeds declared size of {} bytes (max {} bytes)",
+                        build.size,
+                        MAX_PAPER_JAR_BYTES
+                    );
+                }
+                total_read += n as u64;
                 file.write_all(&buf[..n])
                     .with_context(|| format!("Failed to write to {}", part_path.display()))?;
                 hasher.update(&buf[..n]);
             }
             file.flush()?;
+
+            if total_read != build.size {
+                bail!(
+                    "Downloaded Paper JAR size mismatch (expected {} bytes, got {} bytes)",
+                    build.size,
+                    total_read
+                );
+            }
 
             let actual_hash = hex::encode(hasher.finalize());
             if !actual_hash.eq_ignore_ascii_case(&build.sha256) {
@@ -289,16 +372,80 @@ impl PaperClient {
             return Err(err);
         }
 
-        fs::rename(&part_path, &final_path).with_context(|| {
-            format!(
-                "Failed to move {} to {}",
-                part_path.display(),
-                final_path.display()
-            )
-        })?;
+        if let Err(err) = fs::rename(&part_path, &final_path) {
+            let _ = fs::remove_file(&part_path);
+            return Err(err).with_context(|| {
+                format!(
+                    "Failed to move {} to {}",
+                    part_path.display(),
+                    final_path.display()
+                )
+            });
+        }
 
         println!("Saved Paper JAR to {}", final_path.display());
         Ok(final_path)
+    }
+}
+
+fn validate_jar_name(jar_name: &str) -> Result<()> {
+    if jar_name.is_empty()
+        || jar_name == "."
+        || jar_name == ".jar"
+        || jar_name.contains('/')
+        || jar_name.contains('\\')
+        || jar_name.contains("..")
+        || !jar_name.ends_with(".jar")
+    {
+        bail!("Invalid Paper JAR file name: '{jar_name}'");
+    }
+
+    let mut components = Path::new(jar_name).components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(_)), None) => Ok(()),
+        _ => bail!("Invalid Paper JAR file name: '{jar_name}'"),
+    }
+}
+
+fn validate_sha256_hex(sha256: &str) -> Result<()> {
+    if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("Invalid Paper JAR SHA-256 checksum: expected 64 hex characters");
+    }
+    Ok(())
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host == "127.0.0.1"
+        || host == "[::1]"
+        || host == "::1"
+}
+
+fn is_allowed_download_url(url: &Url, test_http_origin: Option<&(String, u16)>) -> bool {
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+
+    match url.scheme() {
+        "https" => {
+            matches!(url.port(), None | Some(443))
+                && ALLOWED_DOWNLOAD_HOSTS
+                    .iter()
+                    .any(|allowed| host.eq_ignore_ascii_case(allowed))
+        }
+        "http" => {
+            if let Some((test_host, test_port)) = test_http_origin {
+                let port = url.port_or_known_default().unwrap_or(80);
+                host.eq_ignore_ascii_case(test_host) && port == *test_port
+            } else {
+                false
+            }
+        }
+        _ => false,
     }
 }
 
@@ -491,6 +638,188 @@ mod tests {
         assert!(err.to_string().contains("checksum mismatch"));
         assert!(!tmp.join("paper-26.3-270.jar").exists());
         assert!(!tmp.join("paper-26.3-270.jar.part").exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rejects_invalid_jar_names() {
+        assert!(validate_jar_name("paper-1.21.4-123.jar").is_ok());
+
+        for bad in [
+            "",
+            ".",
+            "..",
+            ".jar",
+            "../paper.jar",
+            "/tmp/paper.jar",
+            "sub/paper.jar",
+            "sub\\paper.jar",
+            "paper..jar",
+            "paper.txt",
+        ] {
+            assert!(
+                validate_jar_name(bad).is_err(),
+                "expected jar_name '{bad}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_disallowed_download_urls_and_invalid_sha256() {
+        let valid_sha = "a".repeat(64);
+        assert!(validate_sha256_hex(&valid_sha).is_ok());
+        assert!(validate_sha256_hex("abcd").is_err());
+        assert!(validate_sha256_hex(&"g".repeat(64)).is_err());
+
+        for allowed in [
+            "https://fill.papermc.io/v3/projects/paper/paper.jar",
+            "https://fill-data.papermc.io/paper.jar",
+            "https://api.papermc.io/v2/paper.jar",
+        ] {
+            let url = Url::parse(allowed).unwrap();
+            assert!(
+                is_allowed_download_url(&url, None),
+                "expected '{allowed}' to be allowed"
+            );
+        }
+
+        for disallowed in [
+            "http://fill.papermc.io/paper.jar",
+            "https://evil.example/paper.jar",
+            "https://fill.papermc.io:8443/paper.jar",
+            "https://user:pass@fill.papermc.io/paper.jar",
+            "file:///etc/passwd",
+        ] {
+            let url = Url::parse(disallowed).unwrap();
+            assert!(
+                !is_allowed_download_url(&url, None),
+                "expected '{disallowed}' to be rejected"
+            );
+        }
+
+        let client = PaperClient::new().unwrap();
+        let tmp = std::env::temp_dir().join(format!("portunus-test-meta-{}", std::process::id()));
+        fs::create_dir_all(&tmp).unwrap();
+
+        let bad_url_build = PaperBuild {
+            mc_version: "1.21.4".to_string(),
+            build_id: 123,
+            jar_name: "paper-1.21.4-123.jar".to_string(),
+            download_url: "http://fill.papermc.io/paper.jar".to_string(),
+            sha256: valid_sha.clone(),
+            size: 100,
+            min_java_version: Some(21),
+        };
+        assert!(client.download_jar(&bad_url_build, &tmp).is_err());
+
+        let bad_sha_build = PaperBuild {
+            mc_version: "1.21.4".to_string(),
+            build_id: 123,
+            jar_name: "paper-1.21.4-123.jar".to_string(),
+            download_url: "https://fill.papermc.io/paper.jar".to_string(),
+            sha256: "not-a-sha256".to_string(),
+            size: 100,
+            min_java_version: Some(21),
+        };
+        assert!(client.download_jar(&bad_sha_build, &tmp).is_err());
+
+        let oversized_build = PaperBuild {
+            mc_version: "1.21.4".to_string(),
+            build_id: 123,
+            jar_name: "paper-1.21.4-123.jar".to_string(),
+            download_url: "https://fill.papermc.io/paper.jar".to_string(),
+            sha256: valid_sha,
+            size: MAX_PAPER_JAR_BYTES + 1,
+            min_java_version: Some(21),
+        };
+        assert!(client.download_jar(&oversized_build, &tmp).is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rejects_redirect_off_allowlist_and_leaves_no_part_file() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                    line.clear();
+                }
+                let resp = "HTTP/1.1 302 Found\r\nLocation: https://evil.example/paper.jar\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let base_url = format!("http://{addr}");
+        let client = PaperClient::with_base_url(&base_url).unwrap();
+        let build = PaperBuild {
+            mc_version: "1.21.4".to_string(),
+            build_id: 123,
+            jar_name: "paper-1.21.4-123.jar".to_string(),
+            download_url: format!("{base_url}/redirect"),
+            sha256: "a".repeat(64),
+            size: 100,
+            min_java_version: Some(21),
+        };
+
+        let tmp = std::env::temp_dir().join(format!("portunus-test-redir-{}", std::process::id()));
+        fs::create_dir_all(&tmp).unwrap();
+
+        let err = client.download_jar(&build, &tmp).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("disallowed URL"),
+            "unexpected error: {err:#}"
+        );
+        assert!(!tmp.join("paper-1.21.4-123.jar").exists());
+        assert!(!tmp.join("paper-1.21.4-123.jar.part").exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rejects_download_exceeding_declared_size_with_no_part_file() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                    line.clear();
+                }
+                // Send chunked response without Content-Length that exceeds declared size of 5 bytes.
+                let resp = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n14\r\n01234567890123456789\r\n0\r\n\r\n";
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let base_url = format!("http://{addr}");
+        let client = PaperClient::with_base_url(&base_url).unwrap();
+        let build = PaperBuild {
+            mc_version: "1.21.4".to_string(),
+            build_id: 123,
+            jar_name: "paper-1.21.4-123.jar".to_string(),
+            download_url: format!("{base_url}/oversize.jar"),
+            sha256: hex::encode(Sha256::digest(b"01234")),
+            size: 5,
+            min_java_version: Some(21),
+        };
+
+        let tmp =
+            std::env::temp_dir().join(format!("portunus-test-oversize-{}", std::process::id()));
+        fs::create_dir_all(&tmp).unwrap();
+
+        let err = client.download_jar(&build, &tmp).unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds declared size"),
+            "unexpected error: {err}"
+        );
+        assert!(!tmp.join("paper-1.21.4-123.jar").exists());
+        assert!(!tmp.join("paper-1.21.4-123.jar.part").exists());
 
         let _ = fs::remove_dir_all(&tmp);
     }
