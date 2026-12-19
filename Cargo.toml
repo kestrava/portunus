@@ -7,6 +7,7 @@ rust-version = "1.88"
 license = "AGPL-3.0-only"
 repository = "https://github.com/kestrava/portunus"
 readme = "README.md"
+exclude = [".github/", "contrib/", "install.sh"]
 
 [dependencies]
 anyhow = "1"
